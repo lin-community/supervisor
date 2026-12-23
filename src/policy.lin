@@ -1,0 +1,170 @@
+//! Sans-IO deterministic restart policy, sliding-window intensity tracking,
+//! and exponential backoff computation reusing `resilience.RetryPolicy`.
+
+import resilience
+import std.time
+
+const SUP_I64_MAX: I64 = 9223372036854775807
+
+/// Monotonic millisecond clock used by runtime supervision paths.
+@NoGC
+pub fun MonotonicNowMs() -> I64 {
+	time.NowNanos() / 1000000
+}
+
+/// Elapsed milliseconds from `sinceMs` to `nowMs`, clamped to `[0, I64_MAX]`.
+///
+/// Backward clock steps yield `0` so a restart window never expires prematurely.
+@NoGC
+fun ElapsedMsSince(nowMs: I64, sinceMs: I64) -> I64 {
+	if nowMs <= sinceMs { return 0 }
+	if sinceMs < 0 && nowMs > SUP_I64_MAX + sinceMs { return SUP_I64_MAX }
+	nowMs - sinceMs
+}
+
+/// Computes exponential backoff in milliseconds using `resilience.RetryPolicy`.
+///
+/// `attempt` is 1-based (`1` yields `baseBackoffMs` clamped to `maxBackoffMs`).
+/// Overflow-safe for arbitrarily large attempts and negative inputs.
+@NoGC
+pub fun ComputeBackoffMs(baseBackoffMs: I64, maxBackoffMs: I64, attempt: I64) -> I64 {
+	let cap = if maxBackoffMs < 0 { 0 } else { maxBackoffMs }
+	let base = if baseBackoffMs < 0 {
+		0
+	} else if baseBackoffMs > cap {
+		cap
+	} else {
+		baseBackoffMs
+	}
+	let policy = resilience.RetryPolicy{
+		maxAttempts: 1
+		baseDelayMs: base
+		maxDelayMs: cap
+		maxElapsedMs: 1
+		backoff: .Exponential
+		jitter: false
+	}
+	policy.ComputeBaseDelayMs(attempt)
+}
+
+/// Deterministic sliding-window restart-intensity tracker (sans IO, sans clocks).
+///
+/// Uses an amortized O(1) head cursor and only compacts when at least half of
+/// the backing buffer has expired.
+pub struct RestartTracker {
+	maxRestarts: I64
+	windowMs: I64
+	baseBackoffMs: I64
+	maxBackoffMs: I64
+	timestamps: List[I64]
+	head: I64
+	lastNowMs: I64
+	hasClock: Bool
+}
+
+def RestartTracker {
+	/// Builds a fresh tracker for a child's restart budget.
+	pub fun New(maxRestarts: I64, windowMs: I64, baseBackoffMs: I64, maxBackoffMs: I64) -> RestartTracker {
+		let maxR = if maxRestarts < 0 { 0 } else { maxRestarts }
+		let win = if windowMs < 1 { 1 } else { windowMs }
+		let cap = if maxBackoffMs < 0 { 0 } else { maxBackoffMs }
+		let base = if baseBackoffMs < 0 {
+			0
+		} else if baseBackoffMs > cap {
+			cap
+		} else {
+			baseBackoffMs
+		}
+		RestartTracker{
+			maxRestarts: maxR
+			windowMs: win
+			baseBackoffMs: base
+			maxBackoffMs: cap
+			timestamps: []
+			head: 0
+			lastNowMs: 0
+			hasClock: false
+		}
+	}
+
+	/// Clears all recorded restart timestamps (called on fresh `Start()`).
+	pub fun Reset(var self) {
+		self.timestamps.Clear()
+		self.head = 0
+		self.lastNowMs = 0
+		self.hasClock = false
+	}
+
+	/// Number of restart events still inside the active window at `nowMs`.
+	pub fun ActiveCountAt(var self, nowMs: I64) -> I64 {
+		let effNow = self.ClampNow(nowMs)
+		self.Prune(effNow)
+		self.timestamps.Len() - self.head
+	}
+
+	/// Evaluates one child failure at deterministic `nowMs`.
+	///
+	/// Up to `maxRestarts` failures inside `windowMs` return `shouldRestart = true`
+	/// with exponential backoff computed via `resilience.RetryPolicy`. The next
+	/// failure within the same window returns `tripped = true`.
+	pub fun RecordFailureAt(var self, nowMs: I64) -> RestartDecision {
+		let effNow = self.ClampNow(nowMs)
+		self.Prune(effNow)
+		let active = self.timestamps.Len() - self.head
+		if active >= self.maxRestarts {
+			return RestartDecision{
+				shouldRestart: false
+				tripped: true
+				backoffMs: 0
+				restartsInWindow: active
+			}
+		}
+		self.timestamps.Push(effNow)
+		let count = active + 1
+		let delay = ComputeBackoffMs(self.baseBackoffMs, self.maxBackoffMs, count)
+		RestartDecision{
+			shouldRestart: true
+			tripped: false
+			backoffMs: delay
+			restartsInWindow: count
+		}
+	}
+
+	fun ClampNow(var self, nowMs: I64) -> I64 {
+		if !self.hasClock {
+			self.hasClock = true
+			self.lastNowMs = nowMs
+			return nowMs
+		}
+		if nowMs < self.lastNowMs { return self.lastNowMs }
+		self.lastNowMs = nowMs
+		nowMs
+	}
+
+	fun Prune(var self, nowMs: I64) {
+		let len = self.timestamps.Len()
+		for self.head < len {
+			let ts = self.timestamps[self.head]
+			if ElapsedMsSince(nowMs, ts) >= self.windowMs {
+				self.head += 1
+			} else {
+				break
+			}
+		}
+		if self.head == len {
+			self.timestamps.Clear()
+			self.head = 0
+			return
+		}
+		if self.head >= 64 && self.head * 2 >= len {
+			let kept = List[I64].WithCapacity(len - self.head)
+			var i = self.head
+			for i < len {
+				kept.Push(self.timestamps[i])
+				i += 1
+			}
+			self.timestamps = kept
+			self.head = 0
+		}
+	}
+}

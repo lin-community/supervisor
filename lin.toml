@@ -1,0 +1,12 @@
+[package]
+name = "supervisor"
+version = "0.1.0"
+lin = ">=0.20.0"
+entry = "src"
+description = "Pure-Lin OTP-style coroutine and task supervisor with OneForOne/OneForAll restart strategies, exponential backoff via resilience.RetryPolicy, restart-intensity tripping, optional health probes, and LIFO graceful shutdown."
+description_zh = "纯 Lin Erlang/OTP 风格协程与子任务监督树：支持 OneForOne / OneForAll 重启策略、复用 resilience.RetryPolicy 的指数退避、重启强度熔断、可选健康探针回调与 LIFO 逆序优雅停机。"
+license = "Apache-2.0"
+
+[dependencies]
+"lin-community/resilience" = ">=0.1.0"
+"lin-community/grove" = ">=0.3.2"

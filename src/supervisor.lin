@@ -1,0 +1,331 @@
+//! OTP-style coroutine and task supervisor (`OneForOne` / `OneForAll`).
+//!
+//! Architecture invariants:
+//! - C7: `Supervisor` holds a heap-boxed `^SupervisorState` plus a sibling
+//!   `Channel[Bool](1)` lock handle so copies share both safely.
+//! - C4: Mutual exclusion uses `Channel[Bool](1)` (never spinlocks).
+//! - C2: No early `return` inside non-Unit `spawn` closures.
+//! - P8: ALL user callbacks (`runFn`, `healthFn`, `stopFn`, and optional
+//!   `grove.log.Logger` emission) execute completely outside the lock.
+//! - LIFO shutdown: `Stop()` and `OneForAll` cascade stop shut children down in
+//!   strict reverse registration order (`n - 1` down to `0`).
+
+import grove.log
+
+/// Concurrency-safe OTP-style supervisor handle.
+///
+/// Copying a `Supervisor` shares the underlying boxed state and sibling lock.
+pub struct Supervisor {
+	state: ^SupervisorState
+	lock: Channel[Bool]
+}
+
+fun LockSup(sup: Supervisor) {
+	let ch = sup.lock
+	_ = <-ch
+}
+
+fun UnlockSup(sup: Supervisor) {
+	let ch = sup.lock
+	_ = ch.TrySend(true)
+}
+
+fun GetLoggerSnapshot(sup: Supervisor) -> ?log.Logger {
+	LockSup(sup)
+	defer {
+		UnlockSup(sup)
+	}
+	(*sup.state).logger
+}
+
+fun SetChildState(sup: Supervisor, idx: I64, state: ChildState) {
+	LockSup(sup)
+	defer {
+		UnlockSup(sup)
+	}
+	let st = sup.state
+	if idx < 0 || idx >= (*st).children.Len() { return }
+	var entry = (*st).children[idx]
+	entry.state = state
+	(*st).children.Set(idx, entry)
+}
+
+fun IncrementChildRestarts(sup: Supervisor, idx: I64, newState: ChildState) -> I64 {
+	LockSup(sup)
+	defer {
+		UnlockSup(sup)
+	}
+	let st = sup.state
+	if idx < 0 || idx >= (*st).children.Len() { return 0 }
+	var entry = (*st).children[idx]
+	entry.restarts += 1
+	entry.state = newState
+	let restarts = entry.restarts
+	(*st).children.Set(idx, entry)
+	restarts
+}
+
+fun RecordFailureLocked(sup: Supervisor, idx: I64, nowMs: I64) -> RestartDecision {
+	LockSup(sup)
+	defer {
+		UnlockSup(sup)
+	}
+	let st = sup.state
+	var entry = (*st).children[idx]
+	let decision = entry.tracker.RecordFailureAt(nowMs)
+	(*st).children.Set(idx, entry)
+	decision
+}
+
+fun MarkStoppedUnlessTripped(sup: Supervisor, idx: I64) {
+	LockSup(sup)
+	defer {
+		UnlockSup(sup)
+	}
+	let st = sup.state
+	if idx < 0 || idx >= (*st).children.Len() { return }
+	var entry = (*st).children[idx]
+	if entry.state != .Tripped {
+		entry.state = .Stopped
+		(*st).children.Set(idx, entry)
+	}
+}
+
+fun MarkSupervisorStopped(sup: Supervisor) {
+	LockSup(sup)
+	defer {
+		UnlockSup(sup)
+	}
+	(*sup.state).running = false
+}
+
+def Supervisor {
+	/// Creates a new supervisor with the given `RestartStrategy` and default limits.
+	pub fun New(strategy: RestartStrategy) -> Supervisor {
+		let state = box SupervisorState{
+			strategy: strategy
+			limits: SupervisorLimits.Default()
+			running: false
+			generation: 0
+			children: []
+			ctrlStopCh: .None
+			ctrlTask: .None
+			logger: .None
+		}
+		let lock = Channel[Bool].New(1)
+		_ = lock.TrySend(true)
+		Supervisor{ state: state; lock: lock }
+	}
+
+	/// Creates a new supervisor with explicit resource limits.
+	pub fun NewWithLimits(strategy: RestartStrategy, limits: SupervisorLimits) -> Supervisor ! String {
+		try limits.Validate()
+		let state = box SupervisorState{
+			strategy: strategy
+			limits: limits
+			running: false
+			generation: 0
+			children: []
+			ctrlStopCh: .None
+			ctrlTask: .None
+			logger: .None
+		}
+		let lock = Channel[Bool].New(1)
+		_ = lock.TrySend(true)
+		.Ok(Supervisor{ state: state; lock: lock })
+	}
+
+	/// Attaches an optional `grove.log.Logger` for lifecycle event reporting.
+	///
+	/// Log emission always runs outside the supervisor lock.
+	pub fun WithLogger(self, logger: log.Logger) -> Supervisor {
+		LockSup(self)
+		defer {
+			UnlockSup(self)
+		}
+		(*self.state).logger = .Some(logger)
+		self
+	}
+
+	/// Returns the configured restart strategy.
+	pub fun Strategy(self) -> RestartStrategy {
+		LockSup(self)
+		defer {
+			UnlockSup(self)
+		}
+		(*self.state).strategy
+	}
+
+	/// Returns the number of registered children.
+	pub fun ChildCount(self) -> I64 {
+		LockSup(self)
+		defer {
+			UnlockSup(self)
+		}
+		(*self.state).children.Len()
+	}
+
+	/// Registers a child specification before `Start()`.
+	///
+	/// Rejects invalid fields, empty or duplicate names, registrations exceeding
+	/// `SupervisorLimits.maxChildren`, or calls made while the supervisor is running.
+	pub fun AddChild(self, spec: ChildSpec) -> Unit ! String {
+		try ValidateChildSpec(spec)
+		LockSup(self)
+		defer {
+			UnlockSup(self)
+		}
+		let st = self.state
+		if (*st).running { return .Err("cannot add child while supervisor is running") }
+		if (*st).children.Len() >= (*st).limits.maxChildren {
+			return .Err("supervisor maxChildren limit exceeded")
+		}
+		var i: I64 = 0
+		for i < (*st).children.Len() {
+			if (*st).children[i].spec.name == spec.name {
+				return .Err("duplicate child name: " + spec.name)
+			}
+			i += 1
+		}
+		let tracker = RestartTracker.New(spec.maxRestarts, spec.windowMs, spec.baseBackoffMs, spec.maxBackoffMs)
+		(*st).children.Push(ChildEntry{
+			spec: spec
+			state: .Pending
+			restarts: 0
+			tracker: tracker
+		})
+		.Ok(.())
+	}
+
+	/// Starts supervising all registered children.
+	///
+	/// Returns `.Err` if the supervisor is already running.
+	pub fun Start(self) -> Unit ! String {
+		LockSup(self)
+		let st = self.state
+		if (*st).running {
+			UnlockSup(self)
+			return .Err("supervisor is already running")
+		}
+		let oldTask = (*st).ctrlTask
+		let oldStop = (*st).ctrlStopCh
+		(*st).ctrlTask = .None
+		(*st).ctrlStopCh = .None
+		UnlockSup(self)
+
+		match oldStop {
+			.None => {}
+			.Some(ch) => {
+				var stopCh = ch
+				CloseStopChannel(var stopCh)
+			}
+		}
+		match oldTask {
+			.None => {}
+			.Some(t) => t.Join()
+		}
+
+		LockSup(self)
+		if (*st).running {
+			UnlockSup(self)
+			return .Err("supervisor is already running")
+		}
+		(*st).running = true
+		(*st).generation += 1
+		let startGen = (*st).generation
+		let strategy = (*st).strategy
+		let n = (*st).children.Len()
+		let specs = List[ChildSpec].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			var entry = (*st).children[i]
+			entry.state = .Running
+			entry.restarts = 0
+			entry.tracker.Reset()
+			(*st).children.Set(i, entry)
+			specs.Push(entry.spec)
+			i += 1
+		}
+		let ctrlStopCh = Channel[Bool].New(1)
+		let task = spawn RunController(self, strategy, ctrlStopCh, specs, startGen)
+		(*st).ctrlStopCh = .Some(ctrlStopCh)
+		(*st).ctrlTask = .Some(task)
+		UnlockSup(self)
+		.Ok(.())
+	}
+
+	/// Stops all supervised children in strict LIFO reverse order.
+	///
+	/// Idempotent and safe to call even if already stopped or tripped. All
+	/// `stopFn` callbacks execute outside the supervisor lock.
+	pub fun Stop(self) {
+		LockSup(self)
+		let st = self.state
+		let ctrlStop = (*st).ctrlStopCh
+		let ctrlTask = (*st).ctrlTask
+		(*st).running = false
+		(*st).generation += 1
+		(*st).ctrlStopCh = .None
+		(*st).ctrlTask = .None
+		UnlockSup(self)
+
+		match ctrlStop {
+			.None => {}
+			.Some(ch) => {
+				var stopCh = ch
+				CloseStopChannel(var stopCh)
+			}
+		}
+		match ctrlTask {
+			.None => {}
+			.Some(t) => t.Join()
+		}
+	}
+
+	/// Runs all registered `healthFn` probes outside the lock.
+	///
+	/// Returns `true` when every configured probe reports healthy (or none exist).
+	pub fun RunHealthChecks(self) -> Bool {
+		let probes = List[() -> Bool].New()
+		LockSup(self)
+		let st = self.state
+		var i: I64 = 0
+		for i < (*st).children.Len() {
+			match (*st).children[i].spec.healthFn {
+				.None => {}
+				.Some(fn) => probes.Push(fn)
+			}
+			i += 1
+		}
+		UnlockSup(self)
+
+		var allHealthy = true
+		var p: I64 = 0
+		for p < probes.Len() {
+			let fn = probes[p]
+			if !fn() {
+				allHealthy = false
+			}
+			p += 1
+		}
+		allHealthy
+	}
+
+	/// Returns a consistent point-in-time snapshot of the supervisor status.
+	pub fun Status(self) -> SupervisorStatus {
+		LockSup(self)
+		defer {
+			UnlockSup(self)
+		}
+		let st = self.state
+		let n = (*st).children.Len()
+		let items = List[ChildStatus].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			let entry = (*st).children[i]
+			items.Push(ChildStatus{ name: entry.spec.name; state: entry.state; restarts: entry.restarts })
+			i += 1
+		}
+		SupervisorStatus{ running: (*st).running; children: items }
+	}
+}

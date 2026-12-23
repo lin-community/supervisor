@@ -1,0 +1,626 @@
+@file:When(BuildTarget.IS_TEST)
+
+import grove.log
+import std.io
+import std.testing
+import std.time
+
+struct CounterState {
+	value: I64
+}
+
+struct AtomicCounter {
+	state: ^CounterState
+	lock: Channel[Bool]
+}
+
+def AtomicCounter {
+	fun New() -> AtomicCounter {
+		let lock = Channel[Bool].New(1)
+		_ = lock.TrySend(true)
+		AtomicCounter{ state: box CounterState{ value: 0 }; lock: lock }
+	}
+
+	fun Inc(self) -> I64 {
+		let ch = self.lock
+		_ = <-ch
+		defer {
+			_ = ch.TrySend(true)
+		}
+		(*self.state).value += 1
+		(*self.state).value
+	}
+
+	fun Get(self) -> I64 {
+		let ch = self.lock
+		_ = <-ch
+		defer {
+			_ = ch.TrySend(true)
+		}
+		(*self.state).value
+	}
+}
+
+struct OrderState {
+	items: List[String]
+}
+
+struct OrderLog {
+	state: ^OrderState
+	lock: Channel[Bool]
+}
+
+def OrderLog {
+	fun New() -> OrderLog {
+		let lock = Channel[Bool].New(1)
+		_ = lock.TrySend(true)
+		OrderLog{ state: box OrderState{ items: [] }; lock: lock }
+	}
+
+	fun Push(self, item: String) {
+		let ch = self.lock
+		_ = <-ch
+		defer {
+			_ = ch.TrySend(true)
+		}
+		(*self.state).items.Push(item)
+	}
+
+	fun Snapshot(self) -> List[String] {
+		let ch = self.lock
+		_ = <-ch
+		defer {
+			_ = ch.TrySend(true)
+		}
+		let src = (*self.state).items
+		let out = List[String].WithCapacity(src.Len())
+		var i: I64 = 0
+		for i < src.Len() {
+			out.Push(src[i])
+			i += 1
+		}
+		out
+	}
+}
+
+struct MemWriterState {
+	buf: List[U8]
+}
+
+struct MemWriter {
+	state: ^MemWriterState
+	lock: Channel[Bool]
+}
+
+def MemWriter {
+	fun New() -> MemWriter {
+		let lock = Channel[Bool].New(1)
+		_ = lock.TrySend(true)
+		MemWriter{ state: box MemWriterState{ buf: [] }; lock: lock }
+	}
+
+	fun Text(self) -> String {
+		let ch = self.lock
+		_ = <-ch
+		defer {
+			_ = ch.TrySend(true)
+		}
+		String.FromBytes((*self.state).buf.AsSlice())
+	}
+}
+
+def MemWriter: io.Writer {
+	pub fun Write(var self, data: Slice[U8]) -> I64 ! io.IoError {
+		let ch = self.lock
+		_ = <-ch
+		defer {
+			_ = ch.TrySend(true)
+		}
+		var i: I64 = 0
+		for i < data.Len() {
+			(*self.state).buf.Push(data[i])
+			i += 1
+		}
+		.Ok(data.Len())
+	}
+}
+
+fun WaitUntilState(sup: Supervisor, childIdx: I64, target: ChildState, timeoutMs: I64) -> Bool {
+	let start = time.Instant.Now()
+	for start.Elapsed().AsMillis() < timeoutMs {
+		let st = sup.Status()
+		if childIdx < st.children.Len() && st.children[childIdx].state == target {
+			return true
+		}
+		time.SleepMillis(5)
+	}
+	false
+}
+
+fun WaitUntilCounterAtLeast(counter: AtomicCounter, target: I64, timeoutMs: I64) -> Bool {
+	let start = time.Instant.Now()
+	for start.Elapsed().AsMillis() < timeoutMs {
+		if counter.Get() >= target { return true }
+		time.SleepMillis(5)
+	}
+	false
+}
+
+@Test
+fun TestOneForOneAutoRestartAndRecover(t: ^testing.Test) {
+	let sup = Supervisor.New(.OneForOne)
+	let attempts = AtomicCounter.New()
+	let addRes = sup.AddChild(ChildSpec{
+		name: "flaky"
+		runFn: () => {
+			let n = attempts.Inc()
+			n >= 3
+		}
+		maxRestarts: 5
+		windowMs: 10000
+		baseBackoffMs: 10
+		maxBackoffMs: 50
+	})
+	match addRes {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("AddChild failed: " + e)
+			return
+		}
+	}
+	match sup.Start() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Start failed: " + e)
+			return
+		}
+	}
+	t.Equal(WaitUntilCounterAtLeast(attempts, 3, 2000), true)
+	t.Equal(WaitUntilState(sup, 0, .Stopped, 2000), true)
+	let st = sup.Status()
+	t.Equal(st.children.Len(), 1 as I64)
+	t.Equal(st.children[0].name, "flaky")
+	t.Equal(st.children[0].state.ToString(), "Stopped")
+	t.Equal(st.children[0].restarts, 2 as I64)
+	sup.Stop()
+	t.Equal(sup.Status().running, false)
+}
+
+@Test
+fun TestRestartIntensityTripsChild(t: ^testing.Test) {
+	let sup = Supervisor.New(.OneForOne)
+	let runs = AtomicCounter.New()
+	match sup.AddChild(ChildSpec{
+		name: "crasher"
+		runFn: () => {
+			_ = runs.Inc()
+			false
+		}
+		maxRestarts: 3
+		windowMs: 60000
+		baseBackoffMs: 5
+		maxBackoffMs: 20
+	}) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("AddChild failed: " + e)
+			return
+		}
+	}
+	match sup.Start() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Start failed: " + e)
+			return
+		}
+	}
+	t.Equal(WaitUntilState(sup, 0, .Tripped, 2000), true)
+	let st = sup.Status()
+	t.Equal(st.children[0].state.ToString(), "Tripped")
+	t.Equal(st.children[0].restarts, 3 as I64)
+	t.Equal(runs.Get(), 4 as I64)
+	sup.Stop()
+	// Tripped status is preserved post-Stop until next Start().
+	t.Equal(sup.Status().children[0].state.ToString(), "Tripped")
+}
+
+@Test
+fun TestOneForAllCascadeRestart(t: ^testing.Test) {
+	let sup = Supervisor.New(.OneForAll)
+	let c0Runs = AtomicCounter.New()
+	let c1Runs = AtomicCounter.New()
+	let stops = OrderLog.New()
+	match sup.AddChild(ChildSpec{
+		name: "svc-a"
+		runFn: () => {
+			_ = c0Runs.Inc()
+			true
+		}
+		maxRestarts: 3
+		windowMs: 10000
+		baseBackoffMs: 10
+		maxBackoffMs: 30
+		stopFn: .Some(() => { stops.Push("svc-a") })
+	}) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("AddChild svc-a failed: " + e)
+			return
+		}
+	}
+	match sup.AddChild(ChildSpec{
+		name: "svc-b"
+		runFn: () => {
+			let n = c1Runs.Inc()
+			n >= 2
+		}
+		maxRestarts: 3
+		windowMs: 10000
+		baseBackoffMs: 10
+		maxBackoffMs: 30
+		stopFn: .Some(() => { stops.Push("svc-b") })
+	}) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("AddChild svc-b failed: " + e)
+			return
+		}
+	}
+	match sup.Start() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Start failed: " + e)
+			return
+		}
+	}
+	t.Equal(WaitUntilCounterAtLeast(c0Runs, 2, 2000), true)
+	t.Equal(WaitUntilCounterAtLeast(c1Runs, 2, 2000), true)
+	t.Equal(WaitUntilState(sup, 0, .Stopped, 2000), true)
+	t.Equal(WaitUntilState(sup, 1, .Stopped, 2000), true)
+	let st = sup.Status()
+	t.Equal(st.children[0].restarts, 1 as I64)
+	t.Equal(st.children[1].restarts, 1 as I64)
+	sup.Stop()
+	let order = stops.Snapshot()
+	// First cascade stop in LIFO order: svc-b then svc-a.
+	t.Equal(order.Len() >= 2, true)
+	t.Equal(order[0], "svc-b")
+	t.Equal(order[1], "svc-a")
+}
+
+@Test
+fun TestLifoReverseShutdownOrderAndFastExit(t: ^testing.Test) {
+	let sup = Supervisor.New(.OneForOne)
+	let stops = OrderLog.New()
+	let names: List[String] = ["db", "cache", "http"]
+	var i: I64 = 0
+	for i < names.Len() {
+		let nm = names[i]
+		match sup.AddChild(ChildSpec{
+			name: nm
+			runFn: () => {
+				time.SleepMillis(20)
+				true
+			}
+			stopFn: .Some(() => { stops.Push(nm) })
+		}) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Fail("AddChild failed: " + e)
+				return
+			}
+		}
+		i += 1
+	}
+	match sup.Start() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Start failed: " + e)
+			return
+		}
+	}
+	time.SleepMillis(5)
+	let stopStart = time.Instant.Now()
+	sup.Stop()
+	let elapsedMs = stopStart.Elapsed().AsMillis()
+	t.Equal(elapsedMs < 500, true)
+	t.Equal(sup.Status().running, false)
+	let order = stops.Snapshot()
+	t.Equal(order.Len(), 3 as I64)
+	t.Equal(order[0], "http")
+	t.Equal(order[1], "cache")
+	t.Equal(order[2], "db")
+	// Idempotent Stop() must not double-invoke stopFn.
+	sup.Stop()
+	t.Equal(stops.Snapshot().Len(), 3 as I64)
+}
+
+@Test
+fun TestHealthProbeTriggersRestartAndRunHealthChecks(t: ^testing.Test) {
+	let sup = Supervisor.New(.OneForOne)
+	let probeCalls = AtomicCounter.New()
+	match sup.AddChild(ChildSpec{
+		name: "probed"
+		runFn: () => true
+		maxRestarts: 2
+		windowMs: 10000
+		baseBackoffMs: 5
+		maxBackoffMs: 20
+		healthFn: .Some(() => {
+			let n = probeCalls.Inc()
+			n >= 2
+		})
+	}) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("AddChild failed: " + e)
+			return
+		}
+	}
+	match sup.Start() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Start failed: " + e)
+			return
+		}
+	}
+	t.Equal(WaitUntilCounterAtLeast(probeCalls, 2, 2000), true)
+	t.Equal(WaitUntilState(sup, 0, .Stopped, 2000), true)
+	t.Equal(sup.Status().children[0].restarts, 1 as I64)
+	t.Equal(sup.RunHealthChecks(), true)
+	sup.Stop()
+}
+
+@Test
+fun TestBackoffAndRestartTrackerWindowExpiry(t: ^testing.Test) {
+	t.Equal(ComputeBackoffMs(50, 5000, 1), 50 as I64)
+	t.Equal(ComputeBackoffMs(50, 5000, 2), 100 as I64)
+	t.Equal(ComputeBackoffMs(50, 5000, 3), 200 as I64)
+	t.Equal(ComputeBackoffMs(50, 150, 4), 150 as I64)
+	// Overflow safety on huge attempt number.
+	t.Equal(ComputeBackoffMs(50, 5000, 1000), 5000 as I64)
+
+	var tr = RestartTracker.New(2, 100, 10, 80)
+	let d1 = tr.RecordFailureAt(1000)
+	t.Equal(d1.shouldRestart, true)
+	t.Equal(d1.tripped, false)
+	t.Equal(d1.backoffMs, 10 as I64)
+	// Backward clock must not expire window.
+	let d2 = tr.RecordFailureAt(500)
+	t.Equal(d2.shouldRestart, true)
+	t.Equal(d2.backoffMs, 20 as I64)
+	// Third failure inside window trips.
+	let d3 = tr.RecordFailureAt(1050)
+	t.Equal(d3.shouldRestart, false)
+	t.Equal(d3.tripped, true)
+	// After windowMs elapses, failures expire and restart is allowed again.
+	let d4 = tr.RecordFailureAt(1200)
+	t.Equal(d4.shouldRestart, true)
+	t.Equal(d4.tripped, false)
+	t.Equal(d4.restartsInWindow, 1 as I64)
+}
+
+@Test
+fun TestValidationLimitsAndLifecycleErrors(t: ^testing.Test) {
+	let badLimits = Supervisor.NewWithLimits(.OneForOne, SupervisorLimits{ maxChildren: 0 })
+	let badLimitsErr = match badLimits {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	t.Equal(badLimitsErr, true)
+
+	let sup = match Supervisor.NewWithLimits(.OneForOne, SupervisorLimits{ maxChildren: 1 }) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("NewWithLimits failed: " + e)
+			return
+		}
+	}
+	let emptyErr = match sup.AddChild(ChildSpec{ name: "  "; runFn: () => true }) {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	t.Equal(emptyErr, true)
+
+	let negBackoffErr = match sup.AddChild(ChildSpec{ name: "a"; runFn: () => true; baseBackoffMs: -1 }) {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	t.Equal(negBackoffErr, true)
+
+	let badCapErr = match sup.AddChild(ChildSpec{
+		name: "a"
+		runFn: () => true
+		baseBackoffMs: 100
+		maxBackoffMs: 50
+	}) {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	t.Equal(badCapErr, true)
+
+	let okFirst = match sup.AddChild(ChildSpec{ name: "worker-1"; runFn: () => true }) {
+		.Ok(_) => true
+		.Err(_) => false
+	}
+	t.Equal(okFirst, true)
+	t.Equal(sup.ChildCount(), 1 as I64)
+
+	let limitErr = match sup.AddChild(ChildSpec{ name: "worker-2"; runFn: () => true }) {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	t.Equal(limitErr, true)
+
+	let supDup = Supervisor.New(.OneForOne)
+	_ = supDup.AddChild(ChildSpec{ name: "dup"; runFn: () => true })
+	let dupErr = match supDup.AddChild(ChildSpec{ name: "dup"; runFn: () => true }) {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	t.Equal(dupErr, true)
+
+	match sup.Start() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Start failed: " + e)
+			return
+		}
+	}
+	let doubleStartErr = match sup.Start() {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	t.Equal(doubleStartErr, true)
+
+	let addWhileRunningErr = match sup.AddChild(ChildSpec{ name: "late"; runFn: () => true }) {
+		.Ok(_) => false
+		.Err(_) => true
+	}
+	t.Equal(addWhileRunningErr, true)
+
+	sup.Stop()
+	// Can restart cleanly after Stop().
+	match sup.Start() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Restart after Stop failed: " + e)
+			return
+		}
+	}
+	sup.Stop()
+}
+
+@Test
+fun TestGroveLoggerIntegrationAndZeroChildSupervisor(t: ^testing.Test) {
+	let mw = MemWriter.New()
+	let logger = match log.Logger.NewWithWriter(log.LogOptions{ format: .Json; level: .Info; color: false }, mw) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("Logger.NewWithWriter failed: " + e.ToString())
+			return
+		}
+	}
+	let sup = Supervisor.New(.OneForOne).WithLogger(logger)
+	t.Equal(sup.Strategy().ToString(), "OneForOne")
+	match sup.AddChild(ChildSpec{ name: "logged"; runFn: () => true }) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("AddChild failed: " + e)
+			return
+		}
+	}
+	match sup.Start() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Start failed: " + e)
+			return
+		}
+	}
+	t.Equal(WaitUntilState(sup, 0, .Stopped, 2000), true)
+	sup.Stop()
+	let out = mw.Text()
+	t.Equal(out.Contains("child started"), true)
+	t.Equal(out.Contains("supervisor stopped"), true)
+
+	// Zero-child start/stop exits cleanly.
+	let emptySup = Supervisor.New(.OneForAll)
+	match emptySup.Start() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("empty Start failed: " + e)
+			return
+		}
+	}
+	t.Equal(emptySup.Status().running, true)
+	t.Equal(emptySup.Status().children.Len(), 0 as I64)
+	emptySup.Stop()
+	t.Equal(emptySup.Status().running, false)
+}
+
+@Test
+fun TestOneForAllIntensityTripAndLockFreeReentrancy(t: ^testing.Test) {
+	// OneForAll trip: triggering child trips, sibling stops, supervisor stops.
+	let sup = Supervisor.New(.OneForAll)
+	match sup.AddChild(ChildSpec{
+		name: "healthy-sib"
+		runFn: () => {
+			time.SleepMillis(20)
+			true
+		}
+		maxRestarts: 2
+		windowMs: 60000
+		baseBackoffMs: 5
+		maxBackoffMs: 15
+	}) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("AddChild healthy-sib failed: " + e)
+			return
+		}
+	}
+	match sup.AddChild(ChildSpec{
+		name: "failing-sib"
+		runFn: () => false
+		maxRestarts: 1
+		windowMs: 60000
+		baseBackoffMs: 5
+		maxBackoffMs: 15
+	}) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("AddChild failing-sib failed: " + e)
+			return
+		}
+	}
+	match sup.Start() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Start failed: " + e)
+			return
+		}
+	}
+	t.Equal(WaitUntilState(sup, 1, .Tripped, 2000), true)
+	let st = sup.Status()
+	t.Equal(st.running, false)
+	t.Equal(st.children[0].state.ToString(), "Stopped")
+	t.Equal(st.children[1].state.ToString(), "Tripped")
+	t.Equal(st.children[1].restarts, 1 as I64)
+	sup.Stop()
+
+	// P8 reentrancy: runFn and healthFn call Status() without deadlocking.
+	let reSup = Supervisor.New(.OneForOne)
+	let observed = AtomicCounter.New()
+	match reSup.AddChild(ChildSpec{
+		name: "reentrant"
+		runFn: () => {
+			let snap = reSup.Status()
+			if snap.children.Len() == 1 {
+				_ = observed.Inc()
+			}
+			true
+		}
+		healthFn: .Some(() => {
+			let snap = reSup.Status()
+			if snap.children.Len() == 1 {
+				_ = observed.Inc()
+			}
+			true
+		})
+	}) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("AddChild reentrant failed: " + e)
+			return
+		}
+	}
+	match reSup.Start() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Start reentrant failed: " + e)
+			return
+		}
+	}
+	t.Equal(WaitUntilCounterAtLeast(observed, 2, 2000), true)
+	reSup.Stop()
+}

@@ -1,0 +1,86 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import std.time
+
+@When(BuildTarget.HAS_THREADS)
+fun StatusReaderWorker(sup: Supervisor, iters: I64) -> I64 {
+	var okCount: I64 = 0
+	var i: I64 = 0
+	for i < iters {
+		let st = sup.Status()
+		if st.children.Len() == 3 {
+			okCount += 1
+		}
+		i += 1
+	}
+	okCount
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestFourCoroutinesConcurrentStatusRace(t: ^testing.Test) {
+	let sup = Supervisor.New(.OneForOne)
+	var c: I64 = 0
+	for c < 3 {
+		let id = c
+		match sup.AddChild(ChildSpec{
+			name: "w-" + id.ToString()
+			runFn: () => {
+				time.SleepMillis(5)
+				id != 1
+			}
+			maxRestarts: 4
+			windowMs: 60000
+			baseBackoffMs: 5
+			maxBackoffMs: 15
+		}) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Fail("AddChild failed: " + e)
+				return
+			}
+		}
+		c += 1
+	}
+	match sup.Start() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Start failed: " + e)
+			return
+		}
+	}
+
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < 4 {
+		tasks.Push(spawn StatusReaderWorker(sup, 300))
+		w += 1
+	}
+	var totalOk: I64 = 0
+	for task in tasks {
+		totalOk += task.Join()
+	}
+	t.Equal(totalOk, 1200 as I64)
+	sup.Stop()
+	let finalStatus = sup.Status()
+	t.Equal(finalStatus.running, false)
+	t.Equal(finalStatus.children.Len(), 3 as I64)
+}
+
+@Test
+fun TestHighIterationRestartTrackerPruning(t: ^testing.Test) {
+	var tr = RestartTracker.New(100, 50, 10, 500)
+	var restarted: I64 = 0
+	var i: I64 = 0
+	// Advance clock by 100ms per failure so every prior timestamp expires.
+	for i < 20000 {
+		let d = tr.RecordFailureAt(i * 100)
+		if d.shouldRestart {
+			restarted += 1
+		}
+		i += 1
+	}
+	t.Equal(restarted, 20000 as I64)
+	t.Equal(tr.ActiveCountAt(20000 * 100 + 200), 0 as I64)
+}

@@ -1,0 +1,108 @@
+# supervisor
+
+Pure-Lin OTP-style coroutine and task supervisor with `OneForOne` / `OneForAll` restart strategies, exponential backoff powered by [`resilience`](https://github.com/lin-community/resilience) (`RetryPolicy`), sliding-window restart-intensity tripping, optional health probe and shutdown callbacks, optional structured lifecycle logging via [`grove`](https://github.com/lin-community/grove) (`grove.log`), and strict LIFO reverse graceful shutdown.
+
+Built for [Lin](https://github.com/linlang-dev/lin) `>= 0.20.0`.
+
+## Features
+
+- **Exact-Name OTP-Style API**: `RestartStrategy` (`OneForOne`, `OneForAll`), `ChildState` (`Pending`, `Running`, `Restarting`, `Stopped`, `Tripped`), `ChildSpec`, `ChildStatus`, `SupervisorStatus`, and `Supervisor`.
+- **Restart Strategies**:
+  - `OneForOne`: restarts only the failing child after exponential backoff.
+  - `OneForAll`: stops all children in strict LIFO reverse order and restarts every child in FIFO order.
+- **Exponential Backoff**: delegates delay calculation directly to `resilience.RetryPolicy` with overflow-safe clamping (`ComputeBackoffMs`).
+- **Restart-Intensity Tripping**: sliding-window `RestartTracker` (`maxRestarts` within `windowMs`) with amortized $O(1)$ pruning and monotonic clock-rollback clamping. Exceeding `maxRestarts` transitions the failing child to `.Tripped`.
+- **LIFO Graceful Shutdown**: `Stop()` wakes the controller immediately via a `Channel[Bool]` stop signal, stops children in reverse registration order (`n - 1` down to `0`), executes optional `stopFn` hooks once per child outside locks, and exits cleanly well under `500ms`.
+- **Concurrency & Callback Safety**: `Supervisor` stores a heap-boxed `^SupervisorState` plus a sibling `Channel[Bool](1)` lock handle (C4/C7). All user callbacks (`runFn`, `healthFn`, `stopFn`) and optional `grove.log.Logger` emissions run outside the lock (P8).
+- **Pre-Alloc Limits**: `SupervisorLimits{ maxChildren: 4096 }` validates capacity before registering children (P3).
+
+## Quick Start
+
+```lin
+import supervisor
+
+let sup = supervisor.Supervisor.New(.OneForOne)
+_ = sup.AddChild(supervisor.ChildSpec{
+	name: "worker"
+	runFn: () => true
+	maxRestarts: 5
+	windowMs: 60000
+	baseBackoffMs: 50
+	maxBackoffMs: 5000
+})
+match sup.Start() {
+	.Ok(_) => {}
+	.Err(e) => panic e
+}
+let status = sup.Status()
+let _ = status.running
+sup.Stop()
+```
+
+### Optional Health Probe, Shutdown Hook, and Logging
+
+```lin
+import grove.log
+import supervisor
+
+let logger = match log.Logger.New(log.LogOptions{ format: .Pretty; level: .Info }) {
+	.Ok(l) => l
+	.Err(e) => panic e.ToString()
+}
+let sup = supervisor.Supervisor.New(.OneForAll).WithLogger(logger)
+_ = sup.AddChild(supervisor.ChildSpec{
+	name: "db"
+	runFn: () => true
+	healthFn: .Some(() => true)
+	stopFn: .Some(() => {})
+})
+_ = sup.Start()
+let healthy = sup.RunHealthChecks()
+let _ = healthy
+sup.Stop()
+```
+
+## API Reference
+
+- `RestartStrategy`: `OneForOne` | `OneForAll` (implements `ToString`)
+- `ChildState`: `Pending` | `Running` | `Restarting` | `Stopped` | `Tripped` (implements `ToString`)
+- `SupervisorLimits`: `{ pub maxChildren: I64 = 4096 }` (`Default()`, `Validate()`)
+- `ChildSpec`: `{ pub name: String; pub runFn: () -> Bool; pub maxRestarts: I64 = 5; pub windowMs: I64 = 60000; pub baseBackoffMs: I64 = 50; pub maxBackoffMs: I64 = 5000; pub healthFn: ?(() -> Bool) = .None; pub stopFn: ?(() -> Unit) = .None }`
+- `ChildStatus`: `{ pub name: String; pub state: ChildState; pub restarts: I64 }`
+- `SupervisorStatus`: `{ pub running: Bool; pub children: List[ChildStatus] }`
+- `RestartDecision`: `{ pub shouldRestart: Bool; pub tripped: Bool; pub backoffMs: I64; pub restartsInWindow: I64 }`
+- `ComputeBackoffMs(baseBackoffMs: I64, maxBackoffMs: I64, attempt: I64) -> I64`
+- `RestartTracker`: `New(maxRestarts, windowMs, baseBackoffMs, maxBackoffMs)`, `Reset()`, `ActiveCountAt(nowMs)`, `RecordFailureAt(nowMs)`
+- `Supervisor`:
+  - `New(strategy: RestartStrategy) -> Supervisor`
+  - `NewWithLimits(strategy: RestartStrategy, limits: SupervisorLimits) -> Supervisor ! String`
+  - `WithLogger(self, logger: log.Logger) -> Supervisor`
+  - `Strategy(self) -> RestartStrategy`
+  - `ChildCount(self) -> I64`
+  - `AddChild(self, spec: ChildSpec) -> Unit ! String`
+  - `Start(self) -> Unit ! String`
+  - `Stop(self)` (idempotent, LIFO reverse shutdown `<500ms`)
+  - `RunHealthChecks(self) -> Bool`
+  - `Status(self) -> SupervisorStatus`
+
+## Performance Baselines
+
+Measured with `lin bench . --samples 5 --time 200ms` on `lin 0.20.2`:
+
+| Benchmark | Median | B/op | Allocs/op |
+| --- | --- | --- | --- |
+| `BenchStatusSnapshot` | `4.4 us` | `304 B` | `2` |
+| `BenchBackoffCompute` | `124.2 ns` | `0 B` | `0` |
+| `BenchRestartDecision` | `758.3 ns` | `39 B` | `0` |
+| `BenchChildRegister100` | `1.5 ms` | `49.7 KB` | `110` |
+
+## Known Limitations
+
+- Child `runFn` callbacks are cooperative: returning `false` triggers restart evaluation, and returning `true` runs the optional `healthFn` (if configured) before marking the child cleanly stopped. A child coroutine that blocks indefinitely without cooperating cannot be forcibly preempted by Lin.
+- `OneForAll` marks the triggering child as `.Tripped` and stops sibling children as `.Stopped` when restart intensity is exceeded; `.Tripped` status is preserved post-`Stop()` until the next `Start()`.
+- Controller polling uses short sleep slices (`2ms` idle poll, `5ms` backoff slice) for predictable cross-platform wakeups on Linux and Windows.
+- `RestForOne` and nested multi-level supervisor trees are not included in `0.1.0`.
+
+## License
+
+Apache-2.0 — see [LICENSE](LICENSE).

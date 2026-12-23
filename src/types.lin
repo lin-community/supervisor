@@ -1,0 +1,137 @@
+//! Public types, limits, and validation for the OTP-style `supervisor` package.
+
+import std.strings
+
+/// Default upper bound on children registered under one supervisor.
+pub const DEFAULT_MAX_CHILDREN: I64 = 4096
+
+/// Supervisor restart strategy when a child fails.
+pub enum RestartStrategy {
+	/// Restart only the failing child.
+	OneForOne
+	/// Stop all children in LIFO order and restart every child in FIFO order.
+	OneForAll
+}
+
+def RestartStrategy: ToString {
+	/// Returns `"OneForOne"` or `"OneForAll"`.
+	pub fun ToString(self) -> String {
+		match self {
+			.OneForOne => "OneForOne"
+			.OneForAll => "OneForAll"
+		}
+	}
+}
+
+/// Lifecycle state of a supervised child.
+pub enum ChildState {
+	/// Registered but not yet started.
+	Pending
+	/// Active in the current supervisor generation.
+	Running
+	/// Backing off before its next restart attempt.
+	Restarting
+	/// Cleanly exited or stopped by `Stop()` / cascade stop.
+	Stopped
+	/// Exceeded restart intensity (`maxRestarts` within `windowMs`).
+	Tripped
+}
+
+def ChildState: ToString {
+	/// Returns the canonical variant name.
+	pub fun ToString(self) -> String {
+		match self {
+			.Pending => "Pending"
+			.Running => "Running"
+			.Restarting => "Restarting"
+			.Stopped => "Stopped"
+			.Tripped => "Tripped"
+		}
+	}
+}
+
+/// Hard resource limits enforced before allocating child slots.
+pub struct SupervisorLimits {
+	/// Maximum number of registered children (default `4096`, must be `>= 1`).
+	pub maxChildren: I64 = DEFAULT_MAX_CHILDREN
+}
+
+def SupervisorLimits {
+	/// Returns default supervisor limits.
+	pub fun Default() -> SupervisorLimits {
+		SupervisorLimits{}
+	}
+
+	/// Validates supervisor limits.
+	pub fun Validate(self) -> Unit ! String {
+		if self.maxChildren < 1 { return .Err("maxChildren must be >= 1") }
+		.Ok(.())
+	}
+}
+
+/// Specification for one supervised child task.
+///
+/// `runFn` is always invoked outside the supervisor lock (P8). Returning `true`
+/// indicates a clean exit; returning `false` triggers restart evaluation.
+/// Optional `healthFn` and `stopFn` callbacks are likewise always invoked
+/// outside locks.
+pub struct ChildSpec {
+	/// Unique non-empty name for the child.
+	pub name: String
+	/// Child workload callback. Returns `true` on clean exit, `false` on failure.
+	pub runFn: () -> Bool
+	/// Maximum restarts permitted inside `windowMs` before tripping (default `5`, must be `>= 0`).
+	pub maxRestarts: I64 = 5
+	/// Sliding window duration in milliseconds for restart intensity (default `60000`, must be `>= 1`).
+	pub windowMs: I64 = 60000
+	/// Initial exponential backoff delay in milliseconds (default `50`, must be `>= 0`).
+	pub baseBackoffMs: I64 = 50
+	/// Maximum exponential backoff delay cap in milliseconds (default `5000`, must be `>= baseBackoffMs`).
+	pub maxBackoffMs: I64 = 5000
+	/// Optional health probe callback. Returning `false` marks the child unhealthy and triggers restart.
+	pub healthFn: ?(() -> Bool) = .None
+	/// Optional shutdown hook invoked in LIFO reverse order during `Stop()` or `OneForAll` stop.
+	pub stopFn: ?(() -> Unit) = .None
+}
+
+/// Snapshot of a single child's runtime status.
+pub struct ChildStatus {
+	/// Child name from `ChildSpec.name`.
+	pub name: String
+	/// Current lifecycle state.
+	pub state: ChildState
+	/// Total restart attempts performed since the last `Start()`.
+	pub restarts: I64
+}
+
+/// Point-in-time snapshot of the supervisor and all registered children.
+pub struct SupervisorStatus {
+	/// True while the supervisor controller is active.
+	pub running: Bool
+	/// Per-child snapshots in registration (FIFO) order.
+	pub children: List[ChildStatus]
+}
+
+/// Outcome of evaluating one failure against a child's restart intensity window.
+pub struct RestartDecision {
+	/// True when the child should be restarted after waiting `backoffMs`.
+	pub shouldRestart: Bool
+	/// True when restart intensity was exceeded and the child tripped.
+	pub tripped: Bool
+	/// Backoff delay in milliseconds computed via `resilience.RetryPolicy` (`0` when tripped).
+	pub backoffMs: I64
+	/// Number of restart failures tracked in the current sliding window.
+	pub restartsInWindow: I64
+}
+
+/// Validates a `ChildSpec` before registration.
+fun ValidateChildSpec(spec: ChildSpec) -> Unit ! String {
+	if spec.name.Trim() == "" { return .Err("child name must not be empty") }
+	if spec.maxRestarts < 0 { return .Err("maxRestarts must be >= 0") }
+	if spec.windowMs < 1 { return .Err("windowMs must be >= 1") }
+	if spec.baseBackoffMs < 0 { return .Err("baseBackoffMs must be >= 0") }
+	if spec.maxBackoffMs < spec.baseBackoffMs {
+		return .Err("maxBackoffMs must be >= baseBackoffMs")
+	}
+	.Ok(.())
+}
