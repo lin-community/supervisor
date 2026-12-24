@@ -1,6 +1,6 @@
 [package]
 name = "supervisor"
-version = "0.1.1"
+version = "0.2.0"
 lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin OTP-style coroutine and task supervisor with OneForOne/OneForAll restart strategies, exponential backoff via resilience.RetryPolicy, restart-intensity tripping, optional health probes, and LIFO graceful shutdown."
@@ -9,4 +9,4 @@ license = "Apache-2.0"
 
 [dependencies]
 "lin-community/resilience" = ">=0.1.0"
-"lin-community/grove" = ">=0.3.2"
+"lin-community/grove" = ">=0.6.0"

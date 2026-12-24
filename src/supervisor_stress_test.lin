@@ -37,7 +37,7 @@ fun TestFourCoroutinesConcurrentStatusRace(t: ^testing.Test) {
 		}) {
 			.Ok(_) => {}
 			.Err(e) => {
-				t.Fail("AddChild failed: " + e)
+				t.Fail("AddChild failed: " + e.ToString())
 				return
 			}
 		}
@@ -46,7 +46,7 @@ fun TestFourCoroutinesConcurrentStatusRace(t: ^testing.Test) {
 	match sup.Start() {
 		.Ok(_) => {}
 		.Err(e) => {
-			t.Fail("Start failed: " + e)
+			t.Fail("Start failed: " + e.ToString())
 			return
 		}
 	}

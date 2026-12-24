@@ -2,7 +2,7 @@
 
 纯 [Lin](https://github.com/linlang-dev/lin) Erlang/OTP 风格协程与子任务监督树：支持 `OneForOne` / `OneForAll` 重启策略、复用 [`resilience`](https://github.com/lin-community/resilience)（`RetryPolicy`）的指数退避、滑动窗口重启强度熔断、可选健康探针与停机回调、基于 [`grove`](https://github.com/lin-community/grove)（`grove.log`）的可选结构化生命周期日志，以及严格的 LIFO 逆序优雅停机。
 
-要求 Lin 工具链 `>= 0.20.0`。
+要求 Lin 工具链 `>= 0.21.0`。
 
 ## 核心特性
 
@@ -32,7 +32,7 @@ _ = sup.AddChild(supervisor.ChildSpec{
 })
 match sup.Start() {
 	.Ok(_) => {}
-	.Err(e) => panic e
+	.Err(e) => panic e.ToString()
 }
 let status = sup.Status()
 let _ = status.running
@@ -66,7 +66,9 @@ sup.Stop()
 
 - `RestartStrategy`：`OneForOne` | `OneForAll`（实现 `ToString`）
 - `ChildState`：`Pending` | `Running` | `Restarting` | `Stopped` | `Tripped`（实现 `ToString`）
-- `SupervisorLimits`：`{ pub maxChildren: I64 = 4096 }`（`Default()`、`Validate()`）
+- `SupervisorErrorKind`：`InvalidConfig` | `DuplicateChild` | `LimitExceeded` | `AlreadyRunning`（实现 `Eq`、`ToString`）
+- `SupervisorError`：`{ pub kind: SupervisorErrorKind; pub message: String }`（`New(kind, message)`，实现 `Eq`、`ToString`）
+- `SupervisorLimits`：`{ pub maxChildren: I64 = 4096 }`（`Default()`、`Validate() -> Unit ! SupervisorError`）
 - `ChildSpec`：`{ pub name: String; pub runFn: () -> Bool; pub maxRestarts: I64 = 5; pub windowMs: I64 = 60000; pub baseBackoffMs: I64 = 50; pub maxBackoffMs: I64 = 5000; pub healthFn: ?(() -> Bool) = .None; pub stopFn: ?(() -> Unit) = .None }`
 - `ChildStatus`：`{ pub name: String; pub state: ChildState; pub restarts: I64 }`
 - `SupervisorStatus`：`{ pub running: Bool; pub children: List[ChildStatus] }`
@@ -75,12 +77,12 @@ sup.Stop()
 - `RestartTracker`：`New(maxRestarts, windowMs, baseBackoffMs, maxBackoffMs)`、`Reset()`、`ActiveCountAt(nowMs)`、`RecordFailureAt(nowMs)`
 - `Supervisor`：
   - `New(strategy: RestartStrategy) -> Supervisor`
-  - `NewWithLimits(strategy: RestartStrategy, limits: SupervisorLimits) -> Supervisor ! String`
+  - `NewWithLimits(strategy: RestartStrategy, limits: SupervisorLimits) -> Supervisor ! SupervisorError`
   - `WithLogger(self, logger: log.Logger) -> Supervisor`
   - `Strategy(self) -> RestartStrategy`
   - `ChildCount(self) -> I64`
-  - `AddChild(self, spec: ChildSpec) -> Unit ! String`
-  - `Start(self) -> Unit ! String`
+  - `AddChild(self, spec: ChildSpec) -> Unit ! SupervisorError`
+  - `Start(self) -> Unit ! SupervisorError`
   - `Stop(self)`（幂等，LIFO 逆序停机 `<500ms`）
   - `RunHealthChecks(self) -> Bool`
   - `Status(self) -> SupervisorStatus`
@@ -101,7 +103,7 @@ sup.Stop()
 - 子任务回调 `runFn` 采用协作式语义：返回 `false` 触发重启评估；返回 `true` 时若配置了 `healthFn` 则先执行健康探针，否则视为正常退出。若回调内部永久阻塞且不配合退出，Lin 运行时不支持强制抢占终止协程。
 - `OneForAll` 策略下超过重启强度上限时，触发故障的子任务标记为 `.Tripped`，其余子任务停止为 `.Stopped`；`.Tripped` 状态在 `Stop()` 后会保留供事后排查，直至下次 `Start()` 重置。
 - 控制协程使用短分片轮询（空闲 `2ms`、退避切片 `5ms`），以在 Linux 与 Windows 上提供稳定一致的停机响应延迟。
-- `0.1.0` 暂不包含 `RestForOne` 与多层嵌套监督树。
+- `0.2.0` 暂不包含 `RestForOne` 与多层嵌套监督树。
 
 ## 许可证
 

@@ -63,8 +63,10 @@ def SupervisorLimits {
 	}
 
 	/// Validates supervisor limits.
-	pub fun Validate(self) -> Unit ! String {
-		if self.maxChildren < 1 { return .Err("maxChildren must be >= 1") }
+	pub fun Validate(self) -> Unit ! SupervisorError {
+		if self.maxChildren < 1 {
+			return .Err(SupervisorError.New(.InvalidConfig, "maxChildren must be >= 1"))
+		}
 		.Ok(.())
 	}
 }
@@ -125,13 +127,21 @@ pub struct RestartDecision {
 }
 
 /// Validates a `ChildSpec` before registration.
-fun ValidateChildSpec(spec: ChildSpec) -> Unit ! String {
-	if spec.name.Trim() == "" { return .Err("child name must not be empty") }
-	if spec.maxRestarts < 0 { return .Err("maxRestarts must be >= 0") }
-	if spec.windowMs < 1 { return .Err("windowMs must be >= 1") }
-	if spec.baseBackoffMs < 0 { return .Err("baseBackoffMs must be >= 0") }
+fun ValidateChildSpec(spec: ChildSpec) -> Unit ! SupervisorError {
+	if spec.name.Trim() == "" {
+		return .Err(SupervisorError.New(.InvalidConfig, "child name must not be empty"))
+	}
+	if spec.maxRestarts < 0 {
+		return .Err(SupervisorError.New(.InvalidConfig, "maxRestarts must be >= 0"))
+	}
+	if spec.windowMs < 1 {
+		return .Err(SupervisorError.New(.InvalidConfig, "windowMs must be >= 1"))
+	}
+	if spec.baseBackoffMs < 0 {
+		return .Err(SupervisorError.New(.InvalidConfig, "baseBackoffMs must be >= 0"))
+	}
 	if spec.maxBackoffMs < spec.baseBackoffMs {
-		return .Err("maxBackoffMs must be >= baseBackoffMs")
+		return .Err(SupervisorError.New(.InvalidConfig, "maxBackoffMs must be >= baseBackoffMs"))
 	}
 	.Ok(.())
 }

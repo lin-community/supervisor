@@ -2,7 +2,7 @@
 
 Pure-Lin OTP-style coroutine and task supervisor with `OneForOne` / `OneForAll` restart strategies, exponential backoff powered by [`resilience`](https://github.com/lin-community/resilience) (`RetryPolicy`), sliding-window restart-intensity tripping, optional health probe and shutdown callbacks, optional structured lifecycle logging via [`grove`](https://github.com/lin-community/grove) (`grove.log`), and strict LIFO reverse graceful shutdown.
 
-Built for [Lin](https://github.com/linlang-dev/lin) `>= 0.20.0`.
+Built for [Lin](https://github.com/linlang-dev/lin) `>= 0.21.0`.
 
 ## Features
 
@@ -32,7 +32,7 @@ _ = sup.AddChild(supervisor.ChildSpec{
 })
 match sup.Start() {
 	.Ok(_) => {}
-	.Err(e) => panic e
+	.Err(e) => panic e.ToString()
 }
 let status = sup.Status()
 let _ = status.running
@@ -66,7 +66,9 @@ sup.Stop()
 
 - `RestartStrategy`: `OneForOne` | `OneForAll` (implements `ToString`)
 - `ChildState`: `Pending` | `Running` | `Restarting` | `Stopped` | `Tripped` (implements `ToString`)
-- `SupervisorLimits`: `{ pub maxChildren: I64 = 4096 }` (`Default()`, `Validate()`)
+- `SupervisorErrorKind`: `InvalidConfig` | `DuplicateChild` | `LimitExceeded` | `AlreadyRunning` (implements `Eq`, `ToString`)
+- `SupervisorError`: `{ pub kind: SupervisorErrorKind; pub message: String }` (`New(kind, message)`, implements `Eq`, `ToString`)
+- `SupervisorLimits`: `{ pub maxChildren: I64 = 4096 }` (`Default()`, `Validate() -> Unit ! SupervisorError`)
 - `ChildSpec`: `{ pub name: String; pub runFn: () -> Bool; pub maxRestarts: I64 = 5; pub windowMs: I64 = 60000; pub baseBackoffMs: I64 = 50; pub maxBackoffMs: I64 = 5000; pub healthFn: ?(() -> Bool) = .None; pub stopFn: ?(() -> Unit) = .None }`
 - `ChildStatus`: `{ pub name: String; pub state: ChildState; pub restarts: I64 }`
 - `SupervisorStatus`: `{ pub running: Bool; pub children: List[ChildStatus] }`
@@ -75,12 +77,12 @@ sup.Stop()
 - `RestartTracker`: `New(maxRestarts, windowMs, baseBackoffMs, maxBackoffMs)`, `Reset()`, `ActiveCountAt(nowMs)`, `RecordFailureAt(nowMs)`
 - `Supervisor`:
   - `New(strategy: RestartStrategy) -> Supervisor`
-  - `NewWithLimits(strategy: RestartStrategy, limits: SupervisorLimits) -> Supervisor ! String`
+  - `NewWithLimits(strategy: RestartStrategy, limits: SupervisorLimits) -> Supervisor ! SupervisorError`
   - `WithLogger(self, logger: log.Logger) -> Supervisor`
   - `Strategy(self) -> RestartStrategy`
   - `ChildCount(self) -> I64`
-  - `AddChild(self, spec: ChildSpec) -> Unit ! String`
-  - `Start(self) -> Unit ! String`
+  - `AddChild(self, spec: ChildSpec) -> Unit ! SupervisorError`
+  - `Start(self) -> Unit ! SupervisorError`
   - `Stop(self)` (idempotent, LIFO reverse shutdown `<500ms`)
   - `RunHealthChecks(self) -> Bool`
   - `Status(self) -> SupervisorStatus`
@@ -101,7 +103,7 @@ Measured with `lin bench . --samples 5 --time 200ms` on `lin 0.20.2`:
 - Child `runFn` callbacks are cooperative: returning `false` triggers restart evaluation, and returning `true` runs the optional `healthFn` (if configured) before marking the child cleanly stopped. A child coroutine that blocks indefinitely without cooperating cannot be forcibly preempted by Lin.
 - `OneForAll` marks the triggering child as `.Tripped` and stops sibling children as `.Stopped` when restart intensity is exceeded; `.Tripped` status is preserved post-`Stop()` until the next `Start()`.
 - Controller polling uses short sleep slices (`2ms` idle poll, `5ms` backoff slice) for predictable cross-platform wakeups on Linux and Windows.
-- `RestForOne` and nested multi-level supervisor trees are not included in `0.1.0`.
+- `RestForOne` and nested multi-level supervisor trees are not included in `0.2.0`.
 
 ## License
 

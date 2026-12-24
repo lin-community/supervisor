@@ -164,14 +164,14 @@ fun TestOneForOneAutoRestartAndRecover(t: ^testing.Test) {
 	match addRes {
 		.Ok(_) => {}
 		.Err(e) => {
-			t.Fail("AddChild failed: " + e)
+			t.Fail("AddChild failed: " + e.ToString())
 			return
 		}
 	}
 	match sup.Start() {
 		.Ok(_) => {}
 		.Err(e) => {
-			t.Fail("Start failed: " + e)
+			t.Fail("Start failed: " + e.ToString())
 			return
 		}
 	}
@@ -203,14 +203,14 @@ fun TestRestartIntensityTripsChild(t: ^testing.Test) {
 	}) {
 		.Ok(_) => {}
 		.Err(e) => {
-			t.Fail("AddChild failed: " + e)
+			t.Fail("AddChild failed: " + e.ToString())
 			return
 		}
 	}
 	match sup.Start() {
 		.Ok(_) => {}
 		.Err(e) => {
-			t.Fail("Start failed: " + e)
+			t.Fail("Start failed: " + e.ToString())
 			return
 		}
 	}
@@ -244,7 +244,7 @@ fun TestOneForAllCascadeRestart(t: ^testing.Test) {
 	}) {
 		.Ok(_) => {}
 		.Err(e) => {
-			t.Fail("AddChild svc-a failed: " + e)
+			t.Fail("AddChild svc-a failed: " + e.ToString())
 			return
 		}
 	}
@@ -262,14 +262,14 @@ fun TestOneForAllCascadeRestart(t: ^testing.Test) {
 	}) {
 		.Ok(_) => {}
 		.Err(e) => {
-			t.Fail("AddChild svc-b failed: " + e)
+			t.Fail("AddChild svc-b failed: " + e.ToString())
 			return
 		}
 	}
 	match sup.Start() {
 		.Ok(_) => {}
 		.Err(e) => {
-			t.Fail("Start failed: " + e)
+			t.Fail("Start failed: " + e.ToString())
 			return
 		}
 	}
@@ -306,7 +306,7 @@ fun TestLifoReverseShutdownOrderAndFastExit(t: ^testing.Test) {
 		}) {
 			.Ok(_) => {}
 			.Err(e) => {
-				t.Fail("AddChild failed: " + e)
+				t.Fail("AddChild failed: " + e.ToString())
 				return
 			}
 		}
@@ -315,7 +315,7 @@ fun TestLifoReverseShutdownOrderAndFastExit(t: ^testing.Test) {
 	match sup.Start() {
 		.Ok(_) => {}
 		.Err(e) => {
-			t.Fail("Start failed: " + e)
+			t.Fail("Start failed: " + e.ToString())
 			return
 		}
 	}
@@ -353,14 +353,14 @@ fun TestHealthProbeTriggersRestartAndRunHealthChecks(t: ^testing.Test) {
 	}) {
 		.Ok(_) => {}
 		.Err(e) => {
-			t.Fail("AddChild failed: " + e)
+			t.Fail("AddChild failed: " + e.ToString())
 			return
 		}
 	}
 	match sup.Start() {
 		.Ok(_) => {}
 		.Err(e) => {
-			t.Fail("Start failed: " + e)
+			t.Fail("Start failed: " + e.ToString())
 			return
 		}
 	}
@@ -405,26 +405,26 @@ fun TestValidationLimitsAndLifecycleErrors(t: ^testing.Test) {
 	let badLimits = Supervisor.NewWithLimits(.OneForOne, SupervisorLimits{ maxChildren: 0 })
 	let badLimitsErr = match badLimits {
 		.Ok(_) => false
-		.Err(_) => true
+		.Err(e) => e.kind == .InvalidConfig && e.ToString().Contains("InvalidConfig")
 	}
 	t.Equal(badLimitsErr, true)
 
 	let sup = match Supervisor.NewWithLimits(.OneForOne, SupervisorLimits{ maxChildren: 1 }) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail("NewWithLimits failed: " + e)
+			t.Fail("NewWithLimits failed: " + e.ToString())
 			return
 		}
 	}
 	let emptyErr = match sup.AddChild(ChildSpec{ name: "  "; runFn: () => true }) {
 		.Ok(_) => false
-		.Err(_) => true
+		.Err(e) => e.kind == .InvalidConfig
 	}
 	t.Equal(emptyErr, true)
 
 	let negBackoffErr = match sup.AddChild(ChildSpec{ name: "a"; runFn: () => true; baseBackoffMs: -1 }) {
 		.Ok(_) => false
-		.Err(_) => true
+		.Err(e) => e.kind == .InvalidConfig
 	}
 	t.Equal(negBackoffErr, true)
 
@@ -435,7 +435,7 @@ fun TestValidationLimitsAndLifecycleErrors(t: ^testing.Test) {
 		maxBackoffMs: 50
 	}) {
 		.Ok(_) => false
-		.Err(_) => true
+		.Err(e) => e.kind == .InvalidConfig
 	}
 	t.Equal(badCapErr, true)
 
@@ -448,7 +448,7 @@ fun TestValidationLimitsAndLifecycleErrors(t: ^testing.Test) {
 
 	let limitErr = match sup.AddChild(ChildSpec{ name: "worker-2"; runFn: () => true }) {
 		.Ok(_) => false
-		.Err(_) => true
+		.Err(e) => e.kind == .LimitExceeded
 	}
 	t.Equal(limitErr, true)
 
@@ -456,35 +456,46 @@ fun TestValidationLimitsAndLifecycleErrors(t: ^testing.Test) {
 	_ = supDup.AddChild(ChildSpec{ name: "dup"; runFn: () => true })
 	let dupErr = match supDup.AddChild(ChildSpec{ name: "dup"; runFn: () => true }) {
 		.Ok(_) => false
-		.Err(_) => true
+		.Err(e) => e.kind == .DuplicateChild
 	}
 	t.Equal(dupErr, true)
 
 	match sup.Start() {
 		.Ok(_) => {}
 		.Err(e) => {
-			t.Fail("Start failed: " + e)
+			t.Fail("Start failed: " + e.ToString())
 			return
 		}
 	}
 	let doubleStartErr = match sup.Start() {
 		.Ok(_) => false
-		.Err(_) => true
+		.Err(e) => e.kind == .AlreadyRunning
 	}
 	t.Equal(doubleStartErr, true)
 
 	let addWhileRunningErr = match sup.AddChild(ChildSpec{ name: "late"; runFn: () => true }) {
 		.Ok(_) => false
-		.Err(_) => true
+		.Err(e) => e.kind == .AlreadyRunning
 	}
 	t.Equal(addWhileRunningErr, true)
+
+	// Verify SupervisorErrorKind and SupervisorError Eq/ToString contracts.
+	let e1 = SupervisorError.New(.InvalidConfig, "bad")
+	let e2 = SupervisorError.New(.InvalidConfig, "bad")
+	let e3 = SupervisorError.New(.DuplicateChild, "bad")
+	t.Equal(e1 == e2, true)
+	t.Equal(e1 == e3, false)
+	t.Equal(e1.kind.ToString(), "InvalidConfig")
+	t.Equal(e1.ToString(), "InvalidConfig: bad")
+	t.Equal(SupervisorError.New(.LimitExceeded, "").ToString(), "LimitExceeded")
+	t.Equal(SupervisorErrorKind.AlreadyRunning.ToString(), "AlreadyRunning")
 
 	sup.Stop()
 	// Can restart cleanly after Stop().
 	match sup.Start() {
 		.Ok(_) => {}
 		.Err(e) => {
-			t.Fail("Restart after Stop failed: " + e)
+			t.Fail("Restart after Stop failed: " + e.ToString())
 			return
 		}
 	}
@@ -506,14 +517,14 @@ fun TestGroveLoggerIntegrationAndZeroChildSupervisor(t: ^testing.Test) {
 	match sup.AddChild(ChildSpec{ name: "logged"; runFn: () => true }) {
 		.Ok(_) => {}
 		.Err(e) => {
-			t.Fail("AddChild failed: " + e)
+			t.Fail("AddChild failed: " + e.ToString())
 			return
 		}
 	}
 	match sup.Start() {
 		.Ok(_) => {}
 		.Err(e) => {
-			t.Fail("Start failed: " + e)
+			t.Fail("Start failed: " + e.ToString())
 			return
 		}
 	}
@@ -528,7 +539,7 @@ fun TestGroveLoggerIntegrationAndZeroChildSupervisor(t: ^testing.Test) {
 	match emptySup.Start() {
 		.Ok(_) => {}
 		.Err(e) => {
-			t.Fail("empty Start failed: " + e)
+			t.Fail("empty Start failed: " + e.ToString())
 			return
 		}
 	}
@@ -555,7 +566,7 @@ fun TestOneForAllIntensityTripAndLockFreeReentrancy(t: ^testing.Test) {
 	}) {
 		.Ok(_) => {}
 		.Err(e) => {
-			t.Fail("AddChild healthy-sib failed: " + e)
+			t.Fail("AddChild healthy-sib failed: " + e.ToString())
 			return
 		}
 	}
@@ -569,14 +580,14 @@ fun TestOneForAllIntensityTripAndLockFreeReentrancy(t: ^testing.Test) {
 	}) {
 		.Ok(_) => {}
 		.Err(e) => {
-			t.Fail("AddChild failing-sib failed: " + e)
+			t.Fail("AddChild failing-sib failed: " + e.ToString())
 			return
 		}
 	}
 	match sup.Start() {
 		.Ok(_) => {}
 		.Err(e) => {
-			t.Fail("Start failed: " + e)
+			t.Fail("Start failed: " + e.ToString())
 			return
 		}
 	}
@@ -610,14 +621,14 @@ fun TestOneForAllIntensityTripAndLockFreeReentrancy(t: ^testing.Test) {
 	}) {
 		.Ok(_) => {}
 		.Err(e) => {
-			t.Fail("AddChild reentrant failed: " + e)
+			t.Fail("AddChild reentrant failed: " + e.ToString())
 			return
 		}
 	}
 	match reSup.Start() {
 		.Ok(_) => {}
 		.Err(e) => {
-			t.Fail("Start reentrant failed: " + e)
+			t.Fail("Start reentrant failed: " + e.ToString())
 			return
 		}
 	}

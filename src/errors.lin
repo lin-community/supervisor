@@ -1,0 +1,79 @@
+//! Structured errors returned by fallible `supervisor` APIs.
+
+/// Error category returned by fallible `supervisor` operations.
+pub enum SupervisorErrorKind {
+	/// A limit or `ChildSpec` field is out of range or blank.
+	InvalidConfig
+	/// A child with the same name is already registered.
+	DuplicateChild
+	/// Registering another child would exceed `SupervisorLimits.maxChildren`.
+	LimitExceeded
+	/// Operation is not permitted while the supervisor is running.
+	AlreadyRunning
+}
+
+def SupervisorErrorKind: Eq {
+	/// Returns `true` when both error kinds are identical.
+	pub fun Eq(self, other: SupervisorErrorKind) -> Bool {
+		match self {
+			.InvalidConfig => match other {
+				.InvalidConfig => true
+				_ => false
+			}
+			.DuplicateChild => match other {
+				.DuplicateChild => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+			.AlreadyRunning => match other {
+				.AlreadyRunning => true
+				_ => false
+			}
+		}
+	}
+}
+
+def SupervisorErrorKind: ToString {
+	/// Returns the canonical variant name.
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidConfig => "InvalidConfig"
+			.DuplicateChild => "DuplicateChild"
+			.LimitExceeded => "LimitExceeded"
+			.AlreadyRunning => "AlreadyRunning"
+		}
+	}
+}
+
+/// Structured error returned by all fallible functions in `supervisor`.
+pub struct SupervisorError {
+	/// Machine-matchable error category.
+	pub kind: SupervisorErrorKind
+	/// Human-readable error detail.
+	pub message: String
+}
+
+def SupervisorError {
+	/// Creates a new `SupervisorError` with an explicit `kind` and `message`.
+	pub fun New(kind: SupervisorErrorKind, message: String) -> SupervisorError {
+		SupervisorError{ kind: kind; message: message }
+	}
+}
+
+def SupervisorError: Eq {
+	/// Returns `true` when both `kind` and `message` match.
+	pub fun Eq(self, other: SupervisorError) -> Bool {
+		self.kind == other.kind && self.message == other.message
+	}
+}
+
+def SupervisorError: ToString {
+	/// Formats this error as `"<Kind>: <message>"`.
+	pub fun ToString(self) -> String {
+		if self.message.Len() == 0 { return self.kind.ToString() }
+		self.kind.ToString() + ": " + self.message
+	}
+}

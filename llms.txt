@@ -15,6 +15,13 @@
 
 ## Module `src`
 Internal supervisor controller loop, child runner, LIFO shutdown, and
+- `pub enum SupervisorErrorKind { InvalidConfig DuplicateChild LimitExceeded AlreadyRunning }` — Error category returned by fallible `supervisor` operations.
+- `pub fun SupervisorErrorKind.Eq(self, other: SupervisorErrorKind) -> Bool` — Returns `true` when both error kinds are identical.
+- `pub fun SupervisorErrorKind.ToString(self) -> String` — Returns the canonical variant name.
+- `pub struct SupervisorError { pub kind: SupervisorErrorKind pub message: String }` — Structured error returned by all fallible functions in `supervisor`.
+- `pub fun SupervisorError.New(kind: SupervisorErrorKind, message: String) -> SupervisorError` — Creates a new `SupervisorError` with an explicit `kind` and `message`.
+- `pub fun SupervisorError.Eq(self, other: SupervisorError) -> Bool` — Returns `true` when both `kind` and `message` match.
+- `pub fun SupervisorError.ToString(self) -> String` — Formats this error as `"<Kind>: <message>"`.
 - `pub fun MonotonicNowMs() -> I64` — Monotonic millisecond clock used by runtime supervision paths.
 - `pub fun ComputeBackoffMs(baseBackoffMs: I64, maxBackoffMs: I64, attempt: I64) -> I64` — Computes exponential backoff in milliseconds using `resilience.RetryPolicy`.
 - `pub struct RestartTracker { /* private fields */ }` — Deterministic sliding-window restart-intensity tracker (sans IO, sans clocks).
@@ -24,12 +31,12 @@ Internal supervisor controller loop, child runner, LIFO shutdown, and
 - `pub fun RestartTracker.RecordFailureAt(var self, nowMs: I64) -> RestartDecision` — Evaluates one child failure at deterministic `nowMs`.
 - `pub struct Supervisor { /* private fields */ }` — Concurrency-safe OTP-style supervisor handle.
 - `pub fun Supervisor.New(strategy: RestartStrategy) -> Supervisor` — Creates a new supervisor with the given `RestartStrategy` and default limits.
-- `pub fun Supervisor.NewWithLimits(strategy: RestartStrategy, limits: SupervisorLimits) -> Result[Supervisor,String]` — Creates a new supervisor with explicit resource limits.
+- `pub fun Supervisor.NewWithLimits(strategy: RestartStrategy, limits: SupervisorLimits) -> Result[Supervisor,SupervisorError]` — Creates a new supervisor with explicit resource limits.
 - `pub fun Supervisor.WithLogger(self, logger: log.Logger) -> Supervisor` — Attaches an optional `grove.log.Logger` for lifecycle event reporting.
 - `pub fun Supervisor.Strategy(self) -> RestartStrategy` — Returns the configured restart strategy.
 - `pub fun Supervisor.ChildCount(self) -> I64` — Returns the number of registered children.
-- `pub fun Supervisor.AddChild(self, spec: ChildSpec) -> Result[Unit,String]` — Registers a child specification before `Start()`.
-- `pub fun Supervisor.Start(self) -> Result[Unit,String]` — Starts supervising all registered children.
+- `pub fun Supervisor.AddChild(self, spec: ChildSpec) -> Result[Unit,SupervisorError]` — Registers a child specification before `Start()`.
+- `pub fun Supervisor.Start(self) -> Result[Unit,SupervisorError]` — Starts supervising all registered children.
 - `pub fun Supervisor.Stop(self)` — Stops all supervised children in strict LIFO reverse order.
 - `pub fun Supervisor.RunHealthChecks(self) -> Bool` — Runs all registered `healthFn` probes outside the lock.
 - `pub fun Supervisor.Status(self) -> SupervisorStatus` — Returns a consistent point-in-time snapshot of the supervisor status.
@@ -40,7 +47,7 @@ Internal supervisor controller loop, child runner, LIFO shutdown, and
 - `pub fun ChildState.ToString(self) -> String` — Returns the canonical variant name.
 - `pub struct SupervisorLimits { pub maxChildren: I64 }` — Hard resource limits enforced before allocating child slots.
 - `pub fun SupervisorLimits.Default() -> SupervisorLimits` — Returns default supervisor limits.
-- `pub fun SupervisorLimits.Validate(self) -> Result[Unit,String]` — Validates supervisor limits.
+- `pub fun SupervisorLimits.Validate(self) -> Result[Unit,SupervisorError]` — Validates supervisor limits.
 - `pub struct ChildSpec { pub name: String pub runFn: Func()->Bool pub maxRestarts: I64 pub windowMs: I64 pub baseBackoffMs: I64 pub maxBackoffMs: I64 pub healthFn: Option[Func()->Bool] pub stopFn: Option[Func()->Unit] }` — Specification for one supervised child task.
 - `pub struct ChildStatus { pub name: String pub state: ChildState pub restarts: I64 }` — Snapshot of a single child's runtime status.
 - `pub struct SupervisorStatus { pub running: Bool pub children: List[ChildStatus] }` — Point-in-time snapshot of the supervisor and all registered children.
