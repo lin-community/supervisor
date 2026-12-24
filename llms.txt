@@ -1,0 +1,48 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src`
+Internal supervisor controller loop, child runner, LIFO shutdown, and
+- `pub fun MonotonicNowMs() -> I64` — Monotonic millisecond clock used by runtime supervision paths.
+- `pub fun ComputeBackoffMs(baseBackoffMs: I64, maxBackoffMs: I64, attempt: I64) -> I64` — Computes exponential backoff in milliseconds using `resilience.RetryPolicy`.
+- `pub struct RestartTracker { /* private fields */ }` — Deterministic sliding-window restart-intensity tracker (sans IO, sans clocks).
+- `pub fun RestartTracker.New(maxRestarts: I64, windowMs: I64, baseBackoffMs: I64, maxBackoffMs: I64) -> RestartTracker` — Builds a fresh tracker for a child's restart budget.
+- `pub fun RestartTracker.Reset(var self)` — Clears all recorded restart timestamps (called on fresh `Start()`).
+- `pub fun RestartTracker.ActiveCountAt(var self, nowMs: I64) -> I64` — Number of restart events still inside the active window at `nowMs`.
+- `pub fun RestartTracker.RecordFailureAt(var self, nowMs: I64) -> RestartDecision` — Evaluates one child failure at deterministic `nowMs`.
+- `pub struct Supervisor { /* private fields */ }` — Concurrency-safe OTP-style supervisor handle.
+- `pub fun Supervisor.New(strategy: RestartStrategy) -> Supervisor` — Creates a new supervisor with the given `RestartStrategy` and default limits.
+- `pub fun Supervisor.NewWithLimits(strategy: RestartStrategy, limits: SupervisorLimits) -> Result[Supervisor,String]` — Creates a new supervisor with explicit resource limits.
+- `pub fun Supervisor.WithLogger(self, logger: log.Logger) -> Supervisor` — Attaches an optional `grove.log.Logger` for lifecycle event reporting.
+- `pub fun Supervisor.Strategy(self) -> RestartStrategy` — Returns the configured restart strategy.
+- `pub fun Supervisor.ChildCount(self) -> I64` — Returns the number of registered children.
+- `pub fun Supervisor.AddChild(self, spec: ChildSpec) -> Result[Unit,String]` — Registers a child specification before `Start()`.
+- `pub fun Supervisor.Start(self) -> Result[Unit,String]` — Starts supervising all registered children.
+- `pub fun Supervisor.Stop(self)` — Stops all supervised children in strict LIFO reverse order.
+- `pub fun Supervisor.RunHealthChecks(self) -> Bool` — Runs all registered `healthFn` probes outside the lock.
+- `pub fun Supervisor.Status(self) -> SupervisorStatus` — Returns a consistent point-in-time snapshot of the supervisor status.
+- `pub const DEFAULT_MAX_CHILDREN: I64` — Default upper bound on children registered under one supervisor.
+- `pub enum RestartStrategy { OneForOne OneForAll }` — Supervisor restart strategy when a child fails.
+- `pub fun RestartStrategy.ToString(self) -> String` — Returns `"OneForOne"` or `"OneForAll"`.
+- `pub enum ChildState { Pending Running Restarting Stopped Tripped }` — Lifecycle state of a supervised child.
+- `pub fun ChildState.ToString(self) -> String` — Returns the canonical variant name.
+- `pub struct SupervisorLimits { pub maxChildren: I64 }` — Hard resource limits enforced before allocating child slots.
+- `pub fun SupervisorLimits.Default() -> SupervisorLimits` — Returns default supervisor limits.
+- `pub fun SupervisorLimits.Validate(self) -> Result[Unit,String]` — Validates supervisor limits.
+- `pub struct ChildSpec { pub name: String pub runFn: Func()->Bool pub maxRestarts: I64 pub windowMs: I64 pub baseBackoffMs: I64 pub maxBackoffMs: I64 pub healthFn: Option[Func()->Bool] pub stopFn: Option[Func()->Unit] }` — Specification for one supervised child task.
+- `pub struct ChildStatus { pub name: String pub state: ChildState pub restarts: I64 }` — Snapshot of a single child's runtime status.
+- `pub struct SupervisorStatus { pub running: Bool pub children: List[ChildStatus] }` — Point-in-time snapshot of the supervisor and all registered children.
+- `pub struct RestartDecision { pub shouldRestart: Bool pub tripped: Bool pub backoffMs: I64 pub restartsInWindow: I64 }` — Outcome of evaluating one failure against a child's restart intensity window.
+
