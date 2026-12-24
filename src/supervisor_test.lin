@@ -635,3 +635,44 @@ fun TestOneForAllIntensityTripAndLockFreeReentrancy(t: ^testing.Test) {
 	t.Equal(WaitUntilCounterAtLeast(observed, 2, 2000), true)
 	reSup.Stop()
 }
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestSendChildEventBackpressureDrainStopAndClosed(t: ^testing.Test) {
+	// 1. Full channel unblocks and delivers once receiver drains.
+	let eventCh = Channel[ChildEvent].New(1)
+	let stopCh = Channel[Bool].New(1)
+	_ = eventCh.TrySend(ChildEvent{ idx: 0; gen: 1; kind: .ExitedClean })
+	let ev2 = ChildEvent{ idx: 1; gen: 2; kind: .Failed }
+	let sender = spawn SendChildEvent(eventCh, stopCh, ev2)
+	time.SleepMillis(10)
+	let first = eventCh.TryRecv()
+	match first {
+		.Ok(ev) => t.Equal(ev.idx, 0 as I64)
+		_ => t.Fail("expected first event in full channel")
+	}
+	sender.Join()
+	let second = eventCh.RecvTimeout(time.Duration.FromMillis(500))
+	match second {
+		.Ok(ev) => {
+			t.Equal(ev.idx, 1 as I64)
+			t.Equal(ev.gen, 2 as I64)
+		}
+		_ => t.Fail("expected second event after drain")
+	}
+
+	// 2. Full channel unblocks immediately when stopCh is closed.
+	let stopCh2 = Channel[Bool].New(1)
+	_ = eventCh.TrySend(ChildEvent{ idx: 2; gen: 1; kind: .ExitedClean })
+	let senderStop = spawn SendChildEvent(eventCh, stopCh2, ChildEvent{ idx: 3; gen: 1; kind: .Failed })
+	time.SleepMillis(10)
+	var stopMut = stopCh2
+	CloseStopChannel(var stopMut)
+	senderStop.Join()
+
+	// 3. Closed eventCh returns without panicking or blocking.
+	var closedCh = Channel[ChildEvent].New(1)
+	closedCh.Close()
+	let stopCh3 = Channel[Bool].New(1)
+	SendChildEvent(closedCh, stopCh3, ChildEvent{ idx: 4; gen: 1; kind: .ExitedClean })
+}

@@ -82,18 +82,15 @@ fun SleepInterruptible(stopCh: Channel[Bool], durationMs: I64) -> Bool {
 }
 
 fun SendChildEvent(eventCh: Channel[ChildEvent], stopCh: Channel[Bool], ev: ChildEvent) {
-	var sent = false
-	for !sent {
-		match eventCh.TrySend(ev) {
-			.Ok => {
-				sent = true
-			}
-			.Full => {
-				if IsStopped(stopCh) { return }
-				time.SleepMillis(1)
-			}
-			.Closed => return
-		}
+	match eventCh.TrySend(ev) {
+		.Ok => return
+		.Closed => return
+		.Full => {}
+	}
+	if IsStopped(stopCh) { return }
+	select {
+		eventCh <- ev {}
+		let _ = <-stopCh {}
 	}
 }
 
