@@ -73,7 +73,9 @@ def SupervisorError: Eq {
 def SupervisorError: ToString {
 	/// Formats this error as `"<Kind>: <message>"`.
 	pub fun ToString(self) -> String {
-		if self.message.Len() == 0 { return self.kind.ToString() }
+		if self.message.Len() == 0 {
+			return self.kind.ToString()
+		}
 		self.kind.ToString() + ": " + self.message
 	}
 }

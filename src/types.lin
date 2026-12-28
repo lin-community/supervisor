@@ -5,6 +5,37 @@ import std.strings
 /// Default upper bound on children registered under one supervisor.
 pub const DEFAULT_MAX_CHILDREN: I64 = 4096
 
+/// Lifecycle log severity emitted to an optional `LifecycleLogger` callback.
+pub enum LogLevel {
+	/// Fine-grained diagnostic event.
+	Trace
+	/// Debug-level lifecycle detail.
+	Debug
+	/// Normal lifecycle transition (start, restart, clean exit, stop).
+	Info
+	/// Abnormal condition (failure, backoff scheduling, intensity trip).
+	Warn
+	/// Unrecoverable error event.
+	Error
+}
+
+def LogLevel: ToString {
+	/// Returns the canonical variant name.
+	pub fun ToString(self) -> String {
+		match self {
+			.Trace => "Trace"
+			.Debug => "Debug"
+			.Info => "Info"
+			.Warn => "Warn"
+			.Error => "Error"
+		}
+	}
+}
+
+/// Optional callback invoked outside the supervisor lock for lifecycle events:
+/// `(level, message, childName, restarts)`.
+pub type LifecycleLogger = (LogLevel, String, String, I64) -> Unit
+
 /// Supervisor restart strategy when a child fails.
 pub enum RestartStrategy {
 	/// Restart only the failing child.

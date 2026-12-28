@@ -1,6 +1,6 @@
 # supervisor
 
-Pure-Lin OTP-style coroutine and task supervisor with `OneForOne` / `OneForAll` restart strategies, exponential backoff powered by [`resilience`](https://github.com/lin-community/resilience) (`RetryPolicy`), sliding-window restart-intensity tripping, optional health probe and shutdown callbacks, optional structured lifecycle logging via [`grove`](https://github.com/lin-community/grove) (`grove.log`), and strict LIFO reverse graceful shutdown.
+Pure-Lin OTP-style coroutine and task supervisor with `OneForOne` / `OneForAll` restart strategies, exponential backoff powered by [`resilience`](https://github.com/lin-community/resilience) (`RetryPolicy`), sliding-window restart-intensity tripping, optional health probe and shutdown callbacks, an optional lock-free `LifecycleLogger` callback (`(LogLevel, String, String, I64) -> Unit`), and strict LIFO reverse graceful shutdown.
 
 Built for [Lin](https://github.com/linlang-dev/lin) `>= 0.21.0`.
 
@@ -13,7 +13,7 @@ Built for [Lin](https://github.com/linlang-dev/lin) `>= 0.21.0`.
 - **Exponential Backoff**: delegates delay calculation directly to `resilience.RetryPolicy` with overflow-safe clamping (`ComputeBackoffMs`).
 - **Restart-Intensity Tripping**: sliding-window `RestartTracker` (`maxRestarts` within `windowMs`) with amortized $O(1)$ pruning and monotonic clock-rollback clamping. Exceeding `maxRestarts` transitions the failing child to `.Tripped`.
 - **LIFO Graceful Shutdown**: `Stop()` wakes the controller immediately via a `Channel[Bool]` stop signal, stops children in reverse registration order (`n - 1` down to `0`), executes optional `stopFn` hooks once per child outside locks, and exits cleanly well under `500ms`.
-- **Concurrency & Callback Safety**: `Supervisor` stores a heap-boxed `^SupervisorState` plus a sibling `Channel[Bool](1)` lock handle (C4/C7). All user callbacks (`runFn`, `healthFn`, `stopFn`) and optional `grove.log.Logger` emissions run outside the lock (P8).
+- **Concurrency & Callback Safety**: `Supervisor` stores a heap-boxed `^SupervisorState` plus a sibling `Channel[Bool](1)` lock handle (C4/C7). All user callbacks (`runFn`, `healthFn`, `stopFn`) and optional `LifecycleLogger` emissions run outside the lock (P8).
 - **Pre-Alloc Limits**: `SupervisorLimits{ maxChildren: 4096 }` validates capacity before registering children (P3).
 
 ## Quick Start
@@ -42,14 +42,11 @@ sup.Stop()
 ### Optional Health Probe, Shutdown Hook, and Logging
 
 ```lin
-import grove.log
 import supervisor
 
-let logger = match log.Logger.New(log.LogOptions{ format: .Pretty; level: .Info }) {
-	.Ok(l) => l
-	.Err(e) => panic e.ToString()
-}
-let sup = supervisor.Supervisor.New(.OneForAll).WithLogger(logger)
+let sup = supervisor.Supervisor.New(.OneForAll).WithLogger((level, msg, child, restarts) => {
+	let _ = (level.ToString(), msg, child, restarts)
+})
 _ = sup.AddChild(supervisor.ChildSpec{
 	name: "db"
 	runFn: () => true
@@ -75,10 +72,12 @@ sup.Stop()
 - `RestartDecision`: `{ pub shouldRestart: Bool; pub tripped: Bool; pub backoffMs: I64; pub restartsInWindow: I64 }`
 - `ComputeBackoffMs(baseBackoffMs: I64, maxBackoffMs: I64, attempt: I64) -> I64`
 - `RestartTracker`: `New(maxRestarts, windowMs, baseBackoffMs, maxBackoffMs)`, `Reset()`, `ActiveCountAt(nowMs)`, `RecordFailureAt(nowMs)`
+- `LogLevel`: `Trace` | `Debug` | `Info` | `Warn` | `Error` (implements `ToString`)
+- `LifecycleLogger`: `(LogLevel, String, String, I64) -> Unit`
 - `Supervisor`:
   - `New(strategy: RestartStrategy) -> Supervisor`
   - `NewWithLimits(strategy: RestartStrategy, limits: SupervisorLimits) -> Supervisor ! SupervisorError`
-  - `WithLogger(self, logger: log.Logger) -> Supervisor`
+  - `WithLogger(self, logger: LifecycleLogger) -> Supervisor`
   - `Strategy(self) -> RestartStrategy`
   - `ChildCount(self) -> I64`
   - `AddChild(self, spec: ChildSpec) -> Unit ! SupervisorError`

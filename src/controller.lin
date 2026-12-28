@@ -1,10 +1,9 @@
 //! Internal supervisor controller loop, child runner, LIFO shutdown, and
 //! interruptible backoff helpers.
 //!
-//! All user callbacks (`runFn`, `healthFn`, `stopFn`, and `grove.log.Logger`)
+//! All user callbacks (`runFn`, `healthFn`, `stopFn`, and `LifecycleLogger`)
 //! execute outside `Supervisor`'s lock (P8).
 
-import grove.log
 import std.time
 
 struct ChildEntry {
@@ -49,7 +48,7 @@ struct SupervisorState {
 	children: List[ChildEntry]
 	ctrlStopCh: ?Channel[Bool]
 	ctrlTask: ?Task[Unit]
-	logger: ?log.Logger
+	logger: ?LifecycleLogger
 }
 
 fun IsStopped(ch: Channel[Bool]) -> Bool {
@@ -67,13 +66,21 @@ fun CloseStopChannel(var ch: Channel[Bool]) {
 
 /// Sleeps up to `durationMs` in short slices, returning `true` if stopped early.
 fun SleepInterruptible(stopCh: Channel[Bool], durationMs: I64) -> Bool {
-	if IsStopped(stopCh) { return true }
-	if durationMs <= 0 { return false }
+	if IsStopped(stopCh) {
+		return true
+	}
+	if durationMs <= 0 {
+		return false
+	}
 	let start = time.Instant.Now()
 	for true {
-		if IsStopped(stopCh) { return true }
+		if IsStopped(stopCh) {
+			return true
+		}
 		let elapsed = start.Elapsed().AsMillis()
-		if elapsed >= durationMs { return false }
+		if elapsed >= durationMs {
+			return false
+		}
 		let remaining = durationMs - elapsed
 		let step = if remaining < 5 { remaining } else { 5 }
 		time.SleepMillis(step)
@@ -87,27 +94,19 @@ fun SendChildEvent(eventCh: Channel[ChildEvent], stopCh: Channel[Bool], ev: Chil
 		.Closed => return
 		.Full => {}
 	}
-	if IsStopped(stopCh) { return }
+	if IsStopped(stopCh) {
+		return
+	}
 	select {
 		eventCh <- ev {}
 		let _ = <-stopCh {}
 	}
 }
 
-fun EmitLog(loggerOpt: ?log.Logger, level: log.Level, msg: String, childName: String, restarts: I64) {
+fun EmitLog(loggerOpt: ?LifecycleLogger, level: LogLevel, msg: String, childName: String, restarts: I64) {
 	match loggerOpt {
 		.None => {}
-		.Some(logger) => {
-			let fChild = log.Str("child", childName)
-			let fRestarts = log.Int("restarts", restarts)
-			match level {
-				.Info => logger.Info(msg, fChild, fRestarts)
-				.Warn => logger.Warn(msg, fChild, fRestarts)
-				.Error => logger.Error(msg, fChild, fRestarts)
-				.Debug => logger.Debug(msg, fChild, fRestarts)
-				.Trace => logger.Trace(msg, fChild, fRestarts)
-			}
-		}
+		.Some(logger) => logger(level, msg, childName, restarts)
 	}
 }
 
@@ -130,7 +129,11 @@ fun RunChildWorker(idx: I64, gen: I64, spec: ChildSpec, stopCh: Channel[Bool], e
 		.None => SendChildEvent(eventCh, stopCh, ChildEvent{ idx: idx; gen: gen; kind: .ExitedClean })
 		.Some(healthFn) => {
 			let healthy = healthFn()
-			let kind = if healthy { ChildEventKind.ExitedClean } else { ChildEventKind.Failed }
+			let kind = if healthy {
+				ChildEventKind.ExitedClean
+			} else {
+				ChildEventKind.Failed
+			}
 			SendChildEvent(eventCh, stopCh, ChildEvent{ idx: idx; gen: gen; kind: kind })
 		}
 	}
@@ -182,7 +185,15 @@ fun StopAllLifo(sup: Supervisor, specs: List[ChildSpec], handles: List[ChildHand
 	}
 }
 
-fun RestartGroup(sup: Supervisor, specs: List[ChildSpec], handles: List[ChildHandle], childGens: List[I64], groupGen: I64, eventCh: Channel[ChildEvent], logger: ?log.Logger) {
+fun RestartGroup(
+	sup: Supervisor,
+	specs: List[ChildSpec],
+	handles: List[ChildHandle],
+	childGens: List[I64],
+	groupGen: I64,
+	eventCh: Channel[ChildEvent],
+	logger: ?LifecycleLogger,
+) {
 	var k: I64 = 0
 	for k < specs.Len() {
 		let restarts = IncrementChildRestarts(sup, k, .Running)
@@ -194,7 +205,13 @@ fun RestartGroup(sup: Supervisor, specs: List[ChildSpec], handles: List[ChildHan
 	}
 }
 
-fun RunController(sup: Supervisor, strategy: RestartStrategy, ctrlStopCh: Channel[Bool], specs: List[ChildSpec], startGen: I64) {
+fun RunController(
+	sup: Supervisor,
+	strategy: RestartStrategy,
+	ctrlStopCh: Channel[Bool],
+	specs: List[ChildSpec],
+	startGen: I64,
+) {
 	let n = specs.Len()
 	let cap = if n < 16 { 64 } else { n * 4 }
 	let eventCh = Channel[ChildEvent].New(cap)
@@ -269,10 +286,17 @@ fun RunController(sup: Supervisor, strategy: RestartStrategy, ctrlStopCh: Channe
 				}
 				.Ok(ev) => {
 					didWork = true
-					if ev.idx < 0 || ev.idx >= n { continue }
+					if ev.idx < 0 || ev.idx >= n {
+						continue
+					}
 					if strategy == .OneForOne {
-						if ev.gen != childGens[ev.idx] { continue }
-						handles.Set(ev.idx, StopSingleHandle(sup, ev.idx, specs[ev.idx], handles[ev.idx], ev.kind == .ExitedClean))
+						if ev.gen != childGens[ev.idx] {
+							continue
+						}
+						handles.Set(
+							ev.idx,
+							StopSingleHandle(sup, ev.idx, specs[ev.idx], handles[ev.idx], ev.kind == .ExitedClean),
+						)
 						match ev.kind {
 							.ExitedClean => {
 								MarkStoppedUnlessTripped(sup, ev.idx)
@@ -282,12 +306,27 @@ fun RunController(sup: Supervisor, strategy: RestartStrategy, ctrlStopCh: Channe
 								let nowMs = MonotonicNowMs()
 								let decision = RecordFailureLocked(sup, ev.idx, nowMs)
 								if decision.tripped {
-									handles.Set(ev.idx, StopSingleHandle(sup, ev.idx, specs[ev.idx], handles[ev.idx], true))
+									handles.Set(
+										ev.idx,
+										StopSingleHandle(sup, ev.idx, specs[ev.idx], handles[ev.idx], true),
+									)
 									SetChildState(sup, ev.idx, .Tripped)
-									EmitLog(logger, .Warn, "child tripped restart intensity limit", specs[ev.idx].name, decision.restartsInWindow)
+									EmitLog(
+										logger,
+										.Warn,
+										"child tripped restart intensity limit",
+										specs[ev.idx].name,
+										decision.restartsInWindow,
+									)
 								} else {
 									SetChildState(sup, ev.idx, .Restarting)
-									EmitLog(logger, .Warn, "child failed; scheduling restart", specs[ev.idx].name, decision.restartsInWindow)
+									EmitLog(
+										logger,
+										.Warn,
+										"child failed; scheduling restart",
+										specs[ev.idx].name,
+										decision.restartsInWindow,
+									)
 									if decision.backoffMs <= 0 {
 										let nextGen = childGens[ev.idx] + 1
 										childGens.Set(ev.idx, nextGen)
@@ -307,10 +346,15 @@ fun RunController(sup: Supervisor, strategy: RestartStrategy, ctrlStopCh: Channe
 							}
 						}
 					} else {
-						if ev.gen != groupGen { continue }
+						if ev.gen != groupGen {
+							continue
+						}
 						match ev.kind {
 							.ExitedClean => {
-								handles.Set(ev.idx, StopSingleHandle(sup, ev.idx, specs[ev.idx], handles[ev.idx], false))
+								handles.Set(
+									ev.idx,
+									StopSingleHandle(sup, ev.idx, specs[ev.idx], handles[ev.idx], false),
+								)
 								MarkStoppedUnlessTripped(sup, ev.idx)
 							}
 							.Failed => {
@@ -320,7 +364,13 @@ fun RunController(sup: Supervisor, strategy: RestartStrategy, ctrlStopCh: Channe
 								StopAllLifo(sup, specs, handles, true)
 								if decision.tripped {
 									SetChildState(sup, ev.idx, .Tripped)
-									EmitLog(logger, .Warn, "OneForAll child tripped restart intensity limit", specs[ev.idx].name, decision.restartsInWindow)
+									EmitLog(
+										logger,
+										.Warn,
+										"OneForAll child tripped restart intensity limit",
+										specs[ev.idx].name,
+										decision.restartsInWindow,
+									)
 									groupTripped = true
 									MarkSupervisorStopped(sup)
 								} else {
@@ -329,7 +379,13 @@ fun RunController(sup: Supervisor, strategy: RestartStrategy, ctrlStopCh: Channe
 										SetChildState(sup, k, .Restarting)
 										k += 1
 									}
-									EmitLog(logger, .Warn, "OneForAll cascade restart scheduled", specs[ev.idx].name, decision.restartsInWindow)
+									EmitLog(
+										logger,
+										.Warn,
+										"OneForAll cascade restart scheduled",
+										specs[ev.idx].name,
+										decision.restartsInWindow,
+									)
 									if decision.backoffMs <= 0 {
 										if IsStopped(ctrlStopCh) {
 											stopRequested = true
@@ -354,7 +410,9 @@ fun RunController(sup: Supervisor, strategy: RestartStrategy, ctrlStopCh: Channe
 			}
 		}
 
-		if stopRequested || groupTripped { break }
+		if stopRequested || groupTripped {
+			break
+		}
 		if !didWork && SleepInterruptible(ctrlStopCh, 2) {
 			stopRequested = true
 		}

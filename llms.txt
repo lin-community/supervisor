@@ -32,7 +32,7 @@ Internal supervisor controller loop, child runner, LIFO shutdown, and
 - `pub struct Supervisor { /* private fields */ }` — Concurrency-safe OTP-style supervisor handle.
 - `pub fun Supervisor.New(strategy: RestartStrategy) -> Supervisor` — Creates a new supervisor with the given `RestartStrategy` and default limits.
 - `pub fun Supervisor.NewWithLimits(strategy: RestartStrategy, limits: SupervisorLimits) -> Result[Supervisor,SupervisorError]` — Creates a new supervisor with explicit resource limits.
-- `pub fun Supervisor.WithLogger(self, logger: log.Logger) -> Supervisor` — Attaches an optional `grove.log.Logger` for lifecycle event reporting.
+- `pub fun Supervisor.WithLogger(self, logger: LifecycleLogger) -> Supervisor` — Attaches an optional `LifecycleLogger` (`(LogLevel, String, String, I64) -> Unit`) callback for lifecycle event reporting (runs outside lock).
 - `pub fun Supervisor.Strategy(self) -> RestartStrategy` — Returns the configured restart strategy.
 - `pub fun Supervisor.ChildCount(self) -> I64` — Returns the number of registered children.
 - `pub fun Supervisor.AddChild(self, spec: ChildSpec) -> Result[Unit,SupervisorError]` — Registers a child specification before `Start()`.

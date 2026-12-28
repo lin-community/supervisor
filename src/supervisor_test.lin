@@ -1,7 +1,5 @@
 @file:When(BuildTarget.IS_TEST)
 
-import grove.log
-import std.io
 import std.testing
 import std.time
 
@@ -83,45 +81,48 @@ def OrderLog {
 	}
 }
 
-struct MemWriterState {
-	buf: List[U8]
+struct LogCaptureState {
+	lines: List[String]
 }
 
-struct MemWriter {
-	state: ^MemWriterState
+struct LogCapture {
+	state: ^LogCaptureState
 	lock: Channel[Bool]
 }
 
-def MemWriter {
-	fun New() -> MemWriter {
+def LogCapture {
+	fun New() -> LogCapture {
 		let lock = Channel[Bool].New(1)
 		_ = lock.TrySend(true)
-		MemWriter{ state: box MemWriterState{ buf: [] }; lock: lock }
+		LogCapture{ state: box LogCaptureState{ lines: [] }; lock: lock }
 	}
 
-	fun Text(self) -> String {
+	fun Record(self, level: LogLevel, msg: String, childName: String, restarts: I64) {
 		let ch = self.lock
 		_ = <-ch
 		defer {
 			_ = ch.TrySend(true)
 		}
-		String.FromBytes((*self.state).buf.AsSlice())
+		(*self.state).lines.Push(level.ToString() + ":" + msg + ":" + childName + ":" + restarts.ToString())
 	}
-}
 
-def MemWriter: io.Writer {
-	pub fun Write(var self, data: Slice[U8]) -> I64 ! io.IoError {
+	fun Joined(self) -> String {
 		let ch = self.lock
 		_ = <-ch
 		defer {
 			_ = ch.TrySend(true)
 		}
+		let src = (*self.state).lines
+		var out = ""
 		var i: I64 = 0
-		for i < data.Len() {
-			(*self.state).buf.Push(data[i])
+		for i < src.Len() {
+			if i > 0 {
+				out = out + "\n"
+			}
+			out = out + src[i]
 			i += 1
 		}
-		.Ok(data.Len())
+		out
 	}
 }
 
@@ -140,7 +141,9 @@ fun WaitUntilState(sup: Supervisor, childIdx: I64, target: ChildState, timeoutMs
 fun WaitUntilCounterAtLeast(counter: AtomicCounter, target: I64, timeoutMs: I64) -> Bool {
 	let start = time.Instant.Now()
 	for start.Elapsed().AsMillis() < timeoutMs {
-		if counter.Get() >= target { return true }
+		if counter.Get() >= target {
+			return true
+		}
 		time.SleepMillis(5)
 	}
 	false
@@ -240,7 +243,7 @@ fun TestOneForAllCascadeRestart(t: ^testing.Test) {
 		windowMs: 10000
 		baseBackoffMs: 10
 		maxBackoffMs: 30
-		stopFn: .Some(() => { stops.Push("svc-a") })
+		stopFn: .Some(=> { stops.Push("svc-a") })
 	}) {
 		.Ok(_) => {}
 		.Err(e) => {
@@ -258,7 +261,7 @@ fun TestOneForAllCascadeRestart(t: ^testing.Test) {
 		windowMs: 10000
 		baseBackoffMs: 10
 		maxBackoffMs: 30
-		stopFn: .Some(() => { stops.Push("svc-b") })
+		stopFn: .Some(=> { stops.Push("svc-b") })
 	}) {
 		.Ok(_) => {}
 		.Err(e) => {
@@ -302,7 +305,7 @@ fun TestLifoReverseShutdownOrderAndFastExit(t: ^testing.Test) {
 				time.SleepMillis(20)
 				true
 			}
-			stopFn: .Some(() => { stops.Push(nm) })
+			stopFn: .Some(=> { stops.Push(nm) })
 		}) {
 			.Ok(_) => {}
 			.Err(e) => {
@@ -346,7 +349,7 @@ fun TestHealthProbeTriggersRestartAndRunHealthChecks(t: ^testing.Test) {
 		windowMs: 10000
 		baseBackoffMs: 5
 		maxBackoffMs: 20
-		healthFn: .Some(() => {
+		healthFn: .Some(=> {
 			let n = probeCalls.Inc()
 			n >= 2
 		})
@@ -503,16 +506,10 @@ fun TestValidationLimitsAndLifecycleErrors(t: ^testing.Test) {
 }
 
 @Test
-fun TestGroveLoggerIntegrationAndZeroChildSupervisor(t: ^testing.Test) {
-	let mw = MemWriter.New()
-	let logger = match log.Logger.NewWithWriter(log.LogOptions{ format: .Json; level: .Info; color: false }, mw) {
-		.Ok(l) => l
-		.Err(e) => {
-			t.Fail("Logger.NewWithWriter failed: " + e.ToString())
-			return
-		}
-	}
-	let sup = Supervisor.New(.OneForOne).WithLogger(logger)
+fun TestLifecycleLoggerCallbackAndZeroChildSupervisor(t: ^testing.Test) {
+	let cap = LogCapture.New()
+	let sup = Supervisor.New(.OneForOne)
+		.WithLogger { level, msg, childName, restarts => cap.Record(level, msg, childName, restarts) }
 	t.Equal(sup.Strategy().ToString(), "OneForOne")
 	match sup.AddChild(ChildSpec{ name: "logged"; runFn: () => true }) {
 		.Ok(_) => {}
@@ -530,9 +527,14 @@ fun TestGroveLoggerIntegrationAndZeroChildSupervisor(t: ^testing.Test) {
 	}
 	t.Equal(WaitUntilState(sup, 0, .Stopped, 2000), true)
 	sup.Stop()
-	let out = mw.Text()
-	t.Equal(out.Contains("child started"), true)
-	t.Equal(out.Contains("supervisor stopped"), true)
+	let out = cap.Joined()
+	t.Equal(out.Contains("Info:child started:logged:0"), true)
+	t.Equal(out.Contains("Info:supervisor stopped::0"), true)
+	t.Equal(LogLevel.Trace.ToString(), "Trace")
+	t.Equal(LogLevel.Debug.ToString(), "Debug")
+	t.Equal(LogLevel.Info.ToString(), "Info")
+	t.Equal(LogLevel.Warn.ToString(), "Warn")
+	t.Equal(LogLevel.Error.ToString(), "Error")
 
 	// Zero-child start/stop exits cleanly.
 	let emptySup = Supervisor.New(.OneForAll)
@@ -611,7 +613,7 @@ fun TestOneForAllIntensityTripAndLockFreeReentrancy(t: ^testing.Test) {
 			}
 			true
 		}
-		healthFn: .Some(() => {
+		healthFn: .Some(=> {
 			let snap = reSup.Status()
 			if snap.children.Len() == 1 {
 				_ = observed.Inc()

@@ -6,11 +6,9 @@
 //! - C4: Mutual exclusion uses `Channel[Bool](1)` (never spinlocks).
 //! - C2: No early `return` inside non-Unit `spawn` closures.
 //! - P8: ALL user callbacks (`runFn`, `healthFn`, `stopFn`, and optional
-//!   `grove.log.Logger` emission) execute completely outside the lock.
+//!   `LifecycleLogger` emission) execute completely outside the lock.
 //! - LIFO shutdown: `Stop()` and `OneForAll` cascade stop shut children down in
 //!   strict reverse registration order (`n - 1` down to `0`).
-
-import grove.log
 
 /// Concurrency-safe OTP-style supervisor handle.
 ///
@@ -30,7 +28,7 @@ fun UnlockSup(sup: Supervisor) {
 	_ = ch.TrySend(true)
 }
 
-fun GetLoggerSnapshot(sup: Supervisor) -> ?log.Logger {
+fun GetLoggerSnapshot(sup: Supervisor) -> ?LifecycleLogger {
 	LockSup(sup)
 	defer {
 		UnlockSup(sup)
@@ -44,7 +42,9 @@ fun SetChildState(sup: Supervisor, idx: I64, state: ChildState) {
 		UnlockSup(sup)
 	}
 	let st = sup.state
-	if idx < 0 || idx >= (*st).children.Len() { return }
+	if idx < 0 || idx >= (*st).children.Len() {
+		return
+	}
 	var entry = (*st).children[idx]
 	entry.state = state
 	(*st).children.Set(idx, entry)
@@ -56,7 +56,9 @@ fun IncrementChildRestarts(sup: Supervisor, idx: I64, newState: ChildState) -> I
 		UnlockSup(sup)
 	}
 	let st = sup.state
-	if idx < 0 || idx >= (*st).children.Len() { return 0 }
+	if idx < 0 || idx >= (*st).children.Len() {
+		return 0
+	}
 	var entry = (*st).children[idx]
 	entry.restarts += 1
 	entry.state = newState
@@ -83,7 +85,9 @@ fun MarkStoppedUnlessTripped(sup: Supervisor, idx: I64) {
 		UnlockSup(sup)
 	}
 	let st = sup.state
-	if idx < 0 || idx >= (*st).children.Len() { return }
+	if idx < 0 || idx >= (*st).children.Len() {
+		return
+	}
 	var entry = (*st).children[idx]
 	if entry.state != .Tripped {
 		entry.state = .Stopped
@@ -135,10 +139,10 @@ def Supervisor {
 		.Ok(Supervisor{ state: state; lock: lock })
 	}
 
-	/// Attaches an optional `grove.log.Logger` for lifecycle event reporting.
+	/// Attaches an optional `LifecycleLogger` callback for lifecycle event reporting.
 	///
 	/// Log emission always runs outside the supervisor lock.
-	pub fun WithLogger(self, logger: log.Logger) -> Supervisor {
+	pub fun WithLogger(self, logger: LifecycleLogger) -> Supervisor {
 		LockSup(self)
 		defer {
 			UnlockSup(self)

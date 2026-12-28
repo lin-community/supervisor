@@ -17,8 +17,12 @@ pub fun MonotonicNowMs() -> I64 {
 /// Backward clock steps yield `0` so a restart window never expires prematurely.
 @NoGC
 fun ElapsedMsSince(nowMs: I64, sinceMs: I64) -> I64 {
-	if nowMs <= sinceMs { return 0 }
-	if sinceMs < 0 && nowMs > SUP_I64_MAX + sinceMs { return SUP_I64_MAX }
+	if nowMs <= sinceMs {
+		return 0
+	}
+	if sinceMs < 0 && nowMs > SUP_I64_MAX + sinceMs {
+		return SUP_I64_MAX
+	}
 	nowMs - sinceMs
 }
 
@@ -136,7 +140,9 @@ def RestartTracker {
 			self.lastNowMs = nowMs
 			return nowMs
 		}
-		if nowMs < self.lastNowMs { return self.lastNowMs }
+		if nowMs < self.lastNowMs {
+			return self.lastNowMs
+		}
 		self.lastNowMs = nowMs
 		nowMs
 	}
