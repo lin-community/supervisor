@@ -34,7 +34,7 @@ def LogLevel: ToString {
 
 /// Optional callback invoked outside the supervisor lock for lifecycle events:
 /// `(level, message, childName, restarts)`.
-pub type LifecycleLogger = (LogLevel, String, String, I64) -> Unit
+pub alias LifecycleLogger = (LogLevel, String, String, I64) -> Unit
 
 /// Supervisor restart strategy when a child fails.
 pub enum RestartStrategy {
