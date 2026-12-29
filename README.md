@@ -1,8 +1,17 @@
 # supervisor
 
-Pure-Lin OTP-style coroutine and task supervisor with `OneForOne` / `OneForAll` restart strategies, exponential backoff powered by [`resilience`](https://github.com/lin-community/resilience) (`RetryPolicy`), sliding-window restart-intensity tripping, optional health probe and shutdown callbacks, an optional lock-free `LifecycleLogger` callback (`(LogLevel, String, String, I64) -> Unit`), and strict LIFO reverse graceful shutdown.
+English | [简体中文](README.zh-CN.md)
 
-Built for [Lin](https://github.com/linlang-dev/lin) `>= 0.21.0`.
+Pure-Lin OTP-style coroutine and task supervisor with `OneForOne` / `OneForAll` restart strategies, exponential backoff powered by [`resilience`](https://github.com/lin-community/resilience) (`RetryPolicy`), sliding-window restart-intensity tripping, optional health probe and shutdown callbacks, an optional lock-free `LifecycleLogger` callback (`(LogLevel, String, String, I64) -> Unit`, removing the former `grove` dependency in `0.3.0`), and strict LIFO reverse graceful shutdown.
+
+Built for [Lin](https://github.com/linlang-dev/lin) `>=0.22.0`.
+
+## Installation
+
+```toml
+[dependencies]
+"lin-community/supervisor" = "0.3.0"
+```
 
 ## Features
 
@@ -88,7 +97,7 @@ sup.Stop()
 
 ## Performance Baselines
 
-Measured with `lin bench . --samples 5 --time 200ms` on `lin 0.20.2`:
+Measured historically with `lin bench . --samples 5 --time 200ms` (package now requires Lin `>=0.22.0`):
 
 | Benchmark | Median | B/op | Allocs/op |
 | --- | --- | --- | --- |
@@ -102,7 +111,7 @@ Measured with `lin bench . --samples 5 --time 200ms` on `lin 0.20.2`:
 - Child `runFn` callbacks are cooperative: returning `false` triggers restart evaluation, and returning `true` runs the optional `healthFn` (if configured) before marking the child cleanly stopped. A child coroutine that blocks indefinitely without cooperating cannot be forcibly preempted by Lin.
 - `OneForAll` marks the triggering child as `.Tripped` and stops sibling children as `.Stopped` when restart intensity is exceeded; `.Tripped` status is preserved post-`Stop()` until the next `Start()`.
 - Controller polling uses short sleep slices (`2ms` idle poll, `5ms` backoff slice) for predictable cross-platform wakeups on Linux and Windows.
-- `RestForOne` and nested multi-level supervisor trees are not included in `0.2.0`.
+- `RestForOne` and nested multi-level supervisor trees are not included in `0.3.0`.
 
 ## License
 

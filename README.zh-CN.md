@@ -1,8 +1,17 @@
 # supervisor
 
-纯 [Lin](https://github.com/linlang-dev/lin) Erlang/OTP 风格协程与子任务监督树：支持 `OneForOne` / `OneForAll` 重启策略、复用 [`resilience`](https://github.com/lin-community/resilience)（`RetryPolicy`）的指数退避、滑动窗口重启强度熔断、可选健康探针与停机回调、零外部依赖的 `LifecycleLogger` 回调接口（`(LogLevel, String, String, I64) -> Unit`），以及严格的 LIFO 逆序优雅停机。
+[English](README.md) | 简体中文
 
-要求 Lin 工具链 `>= 0.21.0`。
+纯 [Lin](https://github.com/linlang-dev/lin) Erlang/OTP 风格协程与子任务监督树：支持 `OneForOne` / `OneForAll` 重启策略、复用 [`resilience`](https://github.com/lin-community/resilience)（`RetryPolicy`）的指数退避、滑动窗口重启强度熔断、可选健康探针与停机回调、零外部依赖的 `LifecycleLogger` 回调接口（`(LogLevel, String, String, I64) -> Unit`，`0.3.0` 已移除对 `grove` 的依赖），以及严格的 LIFO 逆序优雅停机。
+
+要求 Lin 工具链 `>=0.22.0`。
+
+## 安装
+
+```toml
+[dependencies]
+"lin-community/supervisor" = "0.3.0"
+```
 
 ## 核心特性
 
@@ -88,7 +97,7 @@ sup.Stop()
 
 ## 性能基准（Performance Baselines）
 
-测试命令：`lin bench . --samples 5 --time 200ms`（`lin 0.20.2`）：
+历史测试命令：`lin bench . --samples 5 --time 200ms`（当前包要求 Lin `>=0.22.0`）：
 
 | 基准项 | 中位数（Median） | B/op | Allocs/op |
 | --- | --- | --- | --- |
@@ -102,7 +111,7 @@ sup.Stop()
 - 子任务回调 `runFn` 采用协作式语义：返回 `false` 触发重启评估；返回 `true` 时若配置了 `healthFn` 则先执行健康探针，否则视为正常退出。若回调内部永久阻塞且不配合退出，Lin 运行时不支持强制抢占终止协程。
 - `OneForAll` 策略下超过重启强度上限时，触发故障的子任务标记为 `.Tripped`，其余子任务停止为 `.Stopped`；`.Tripped` 状态在 `Stop()` 后会保留供事后排查，直至下次 `Start()` 重置。
 - 控制协程使用短分片轮询（空闲 `2ms`、退避切片 `5ms`），以在 Linux 与 Windows 上提供稳定一致的停机响应延迟。
-- `0.2.0` 暂不包含 `RestForOne` 与多层嵌套监督树。
+- `0.3.0` 暂不包含 `RestForOne` 与多层嵌套监督树。
 
 ## 许可证
 
