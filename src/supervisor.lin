@@ -103,17 +103,33 @@ fun MarkSupervisorStopped(sup: Supervisor) {
 	(*sup.state).running = false
 }
 
+fun MarkChildTrippedAndStopSupervisor(sup: Supervisor, idx: I64) {
+	LockSup(sup)
+	defer {
+		UnlockSup(sup)
+	}
+	let st = sup.state
+	if idx >= 0 && idx < (*st).children.Len() {
+		var entry = (*st).children[idx]
+		entry.state = .Tripped
+		(*st).children.Set(idx, entry)
+	}
+	(*st).running = false
+}
+
 def Supervisor {
 	/// Creates a new supervisor with the given `RestartStrategy` and default limits.
 	pub fun New(strategy: RestartStrategy) -> Supervisor {
 		let state = box SupervisorState{
 			strategy: strategy
+			internalStrategy: ToInternalStrategy(strategy)
 			limits: SupervisorLimits.Default()
 			running: false
 			generation: 0
 			children: []
 			ctrlStopCh: .None
 			ctrlTask: .None
+			stopDoneCh: .None
 			logger: .None
 		}
 		let lock = Channel[Bool].New(1)
@@ -126,17 +142,70 @@ def Supervisor {
 		try limits.Validate()
 		let state = box SupervisorState{
 			strategy: strategy
+			internalStrategy: ToInternalStrategy(strategy)
 			limits: limits
 			running: false
 			generation: 0
 			children: []
 			ctrlStopCh: .None
 			ctrlTask: .None
+			stopDoneCh: .None
 			logger: .None
 		}
 		let lock = Channel[Bool].New(1)
 		_ = lock.TrySend(true)
 		.Ok(Supervisor{ state: state; lock: lock })
+	}
+
+	/// Creates a new Erlang/OTP `RestForOne` supervisor with default limits.
+	///
+	/// When a child fails, the failing child and all children registered after it are stopped
+	/// in LIFO order and restarted in FIFO order, leaving earlier upstream children untouched.
+	pub fun NewRestForOne() -> Supervisor {
+		let state = box SupervisorState{
+			strategy: .OneForOne
+			internalStrategy: .RestForOne
+			limits: SupervisorLimits.Default()
+			running: false
+			generation: 0
+			children: []
+			ctrlStopCh: .None
+			ctrlTask: .None
+			stopDoneCh: .None
+			logger: .None
+		}
+		let lock = Channel[Bool].New(1)
+		_ = lock.TrySend(true)
+		Supervisor{ state: state; lock: lock }
+	}
+
+	/// Creates a new Erlang/OTP `RestForOne` supervisor with explicit resource limits.
+	pub fun NewRestForOneWithLimits(limits: SupervisorLimits) -> Supervisor ! SupervisorError {
+		try limits.Validate()
+		let state = box SupervisorState{
+			strategy: .OneForOne
+			internalStrategy: .RestForOne
+			limits: limits
+			running: false
+			generation: 0
+			children: []
+			ctrlStopCh: .None
+			ctrlTask: .None
+			stopDoneCh: .None
+			logger: .None
+		}
+		let lock = Channel[Bool].New(1)
+		_ = lock.TrySend(true)
+		.Ok(Supervisor{ state: state; lock: lock })
+	}
+
+	/// Returns the canonical name of the active restart strategy (`"OneForOne"`, `"OneForAll"`, or `"RestForOne"`).
+	pub fun StrategyName(self) -> String {
+		LockSup(self)
+		defer {
+			UnlockSup(self)
+		}
+		(*self.state).internalStrategy.ToString()
 	}
 
 	/// Attaches an optional `LifecycleLogger` callback for lifecycle event reporting.
@@ -207,84 +276,122 @@ def Supervisor {
 	///
 	/// Returns `.Err` if the supervisor is already running.
 	pub fun Start(self) -> Unit ! SupervisorError {
-		LockSup(self)
 		let st = self.state
-		if (*st).running {
-			UnlockSup(self)
-			return .Err(SupervisorError.New(.AlreadyRunning, "supervisor is already running"))
-		}
-		let oldTask = (*st).ctrlTask
-		let oldStop = (*st).ctrlStopCh
-		(*st).ctrlTask = .None
-		(*st).ctrlStopCh = .None
-		UnlockSup(self)
-
-		match oldStop {
-			.None => {}
-			.Some(ch) => {
-				var stopCh = ch
-				CloseStopChannel(var stopCh)
+		for true {
+			LockSup(self)
+			if let .Some(pendingStop) = (*st).stopDoneCh {
+				UnlockSup(self)
+				_ = <-pendingStop
+				continue
 			}
-		}
-		match oldTask {
-			.None => {}
-			.Some(t) => t.Join()
-		}
+			if (*st).running {
+				UnlockSup(self)
+				return .Err(SupervisorError.New(.AlreadyRunning, "supervisor is already running"))
+			}
+			let oldTask = (*st).ctrlTask
+			let oldStop = (*st).ctrlStopCh
+			if oldTask.IsSome() || oldStop.IsSome() {
+				let doneCh = Channel[Bool].New(1)
+				(*st).ctrlTask = .None
+				(*st).ctrlStopCh = .None
+				(*st).stopDoneCh = .Some(doneCh)
+				UnlockSup(self)
 
-		LockSup(self)
-		if (*st).running {
+				match oldStop {
+					.None => {}
+					.Some(ch) => {
+						var stopCh = ch
+						CloseStopChannel(var stopCh)
+					}
+				}
+				match oldTask {
+					.None => {}
+					.Some(t) => t.Join()
+				}
+
+				LockSup(self)
+				(*st).stopDoneCh = .None
+				UnlockSup(self)
+				var closeDone = doneCh
+				closeDone.Close()
+				continue
+			}
+
+			(*st).running = true
+			(*st).generation += 1
+			let startGen = (*st).generation
+			let strategy = (*st).internalStrategy
+			let n = (*st).children.Len()
+			let specs = List[ChildSpec].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				var entry = (*st).children[i]
+				entry.state = .Running
+				entry.restarts = 0
+				entry.tracker.Reset()
+				(*st).children.Set(i, entry)
+				specs.Push(entry.spec)
+				i += 1
+			}
+			let ctrlStopCh = Channel[Bool].New(1)
+			let task = spawn RunController(self, strategy, ctrlStopCh, specs, startGen)
+			(*st).ctrlStopCh = .Some(ctrlStopCh)
+			(*st).ctrlTask = .Some(task)
 			UnlockSup(self)
-			return .Err(SupervisorError.New(.AlreadyRunning, "supervisor is already running"))
+			return .Ok(.())
 		}
-		(*st).running = true
-		(*st).generation += 1
-		let startGen = (*st).generation
-		let strategy = (*st).strategy
-		let n = (*st).children.Len()
-		let specs = List[ChildSpec].WithCapacity(n)
-		var i: I64 = 0
-		for i < n {
-			var entry = (*st).children[i]
-			entry.state = .Running
-			entry.restarts = 0
-			entry.tracker.Reset()
-			(*st).children.Set(i, entry)
-			specs.Push(entry.spec)
-			i += 1
-		}
-		let ctrlStopCh = Channel[Bool].New(1)
-		let task = spawn RunController(self, strategy, ctrlStopCh, specs, startGen)
-		(*st).ctrlStopCh = .Some(ctrlStopCh)
-		(*st).ctrlTask = .Some(task)
-		UnlockSup(self)
 		.Ok(.())
 	}
 
 	/// Stops all supervised children in strict LIFO reverse order.
 	///
-	/// Idempotent and safe to call even if already stopped or tripped. All
-	/// `stopFn` callbacks execute outside the supervisor lock.
+	/// Idempotent and safe to call even if already stopped, tripped, or called
+	/// concurrently from multiple coroutines. All `stopFn` callbacks execute
+	/// outside the supervisor lock.
 	pub fun Stop(self) {
-		LockSup(self)
 		let st = self.state
-		let ctrlStop = (*st).ctrlStopCh
-		let ctrlTask = (*st).ctrlTask
-		(*st).running = false
-		(*st).generation += 1
-		(*st).ctrlStopCh = .None
-		(*st).ctrlTask = .None
-		UnlockSup(self)
-
-		match ctrlStop {
-			.None => {}
-			.Some(ch) => {
-				var stopCh = ch
-				CloseStopChannel(var stopCh)
+		for true {
+			LockSup(self)
+			let ctrlStop = (*st).ctrlStopCh
+			let ctrlTask = (*st).ctrlTask
+			if ctrlStop.IsNone() && ctrlTask.IsNone() {
+				(*st).running = false
+				let pendingStop = (*st).stopDoneCh
+				UnlockSup(self)
+				match pendingStop {
+					.None => return
+					.Some(waitCh) => {
+						_ = <-waitCh
+						return
+					}
+				}
 			}
-		}
-		match ctrlTask {
-			.None => {}
-			.Some(t) => t.Join()
+			let doneCh = Channel[Bool].New(1)
+			(*st).running = false
+			(*st).generation += 1
+			(*st).ctrlStopCh = .None
+			(*st).ctrlTask = .None
+			(*st).stopDoneCh = .Some(doneCh)
+			UnlockSup(self)
+
+			match ctrlStop {
+				.None => {}
+				.Some(ch) => {
+					var stopCh = ch
+					CloseStopChannel(var stopCh)
+				}
+			}
+			match ctrlTask {
+				.None => {}
+				.Some(t) => t.Join()
+			}
+
+			LockSup(self)
+			(*st).stopDoneCh = .None
+			UnlockSup(self)
+			var closeDone = doneCh
+			closeDone.Close()
+			return
 		}
 	}
 

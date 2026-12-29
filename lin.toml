@@ -1,6 +1,6 @@
 [package]
 name = "supervisor"
-version = "0.3.0"
+version = "0.3.1"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin OTP-style coroutine and task supervisor with OneForOne/OneForAll restart strategies, exponential backoff via resilience.RetryPolicy, restart-intensity tripping, optional health probes, and LIFO graceful shutdown."

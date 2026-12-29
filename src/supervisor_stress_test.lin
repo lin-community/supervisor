@@ -84,3 +84,86 @@ fun TestHighIterationRestartTrackerPruning(t: ^testing.Test) {
 	t.Equal(restarted, 20000 as I64)
 	t.Equal(tr.ActiveCountAt(20000 * 100 + 200), 0 as I64)
 }
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestConcurrentFailureBurstsAndConcurrentStopRace(t: ^testing.Test) {
+	var si: I64 = 0
+	for si < 3 {
+		let sup = if si == 0 {
+			Supervisor.New(.OneForOne)
+		} else if si == 1 {
+			Supervisor.New(.OneForAll)
+		} else {
+			Supervisor.NewRestForOne()
+		}
+		var c: I64 = 0
+		for c < 3 {
+			let id = c
+			match sup.AddChild(ChildSpec{
+				name: "burst-" + id.ToString()
+				runFn: () => {
+					time.SleepMillis(2)
+					id == 0
+				}
+				maxRestarts: 4
+				windowMs: 60000
+				baseBackoffMs: 2
+				maxBackoffMs: 10
+				healthFn: .Some(=> true)
+				stopFn: .Some(=> { time.SleepMillis(2) })
+			}) {
+				.Ok(_) => {}
+				.Err(e) => {
+					t.Fail("AddChild failed: " + e.ToString())
+					return
+				}
+			}
+			c += 1
+		}
+		match sup.Start() {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Fail("Start failed: " + e.ToString())
+				return
+			}
+		}
+		let workers: List[Task[Bool]] = []
+		// 2 status & health readers + 3 concurrent Stop() callers racing during active failures.
+		workers.Push(spawn {
+			var k: I64 = 0
+			for k < 80 {
+				_ = sup.Status()
+				_ = sup.RunHealthChecks()
+				k += 1
+			}
+			true
+		})
+		workers.Push(spawn {
+			var k: I64 = 0
+			for k < 80 {
+				_ = sup.Status()
+				k += 1
+			}
+			true
+		})
+		var stp: I64 = 0
+		for stp < 3 {
+			workers.Push(spawn {
+				time.SleepMillis(12)
+				sup.Stop()
+				!sup.Status().running
+			})
+			stp += 1
+		}
+		var passed: I64 = 0
+		for w in workers {
+			if w.Join() {
+				passed += 1
+			}
+		}
+		t.Equal(passed, 5 as I64)
+		t.Equal(sup.Status().running, false)
+		si += 1
+	}
+}

@@ -678,3 +678,230 @@ fun TestSendChildEventBackpressureDrainStopAndClosed(t: ^testing.Test) {
 	let stopCh3 = Channel[Bool].New(1)
 	SendChildEvent(closedCh, stopCh3, ChildEvent{ idx: 4; gen: 1; kind: .ExitedClean })
 }
+
+@Test
+fun TestRestForOneRestartsOnlyDownstreamDependents(t: ^testing.Test) {
+	let sup = Supervisor.NewRestForOne()
+	t.Equal(sup.StrategyName(), "RestForOne")
+
+	let dbRuns = AtomicCounter.New()
+	let cacheRuns = AtomicCounter.New()
+	let apiRuns = AtomicCounter.New()
+	let stops = OrderLog.New()
+	let starts = OrderLog.New()
+	let dbDone = Channel[Bool].New(1)
+
+	// Upstream child "db": stays alive until released; must NEVER be stopped or restarted when "cache" fails.
+	match sup.AddChild(ChildSpec{
+		name: "db"
+		runFn: () => {
+			_ = dbRuns.Inc()
+			starts.Push("db")
+			_ = dbDone.RecvTimeoutMs(1500)
+			true
+		}
+		maxRestarts: 3
+		windowMs: 10000
+		baseBackoffMs: 5
+		maxBackoffMs: 20
+		stopFn: .Some(=> { stops.Push("db") })
+	}) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("AddChild db failed: " + e.ToString())
+			return
+		}
+	}
+
+	// Middle child "cache": fails on first run, succeeds on second run.
+	match sup.AddChild(ChildSpec{
+		name: "cache"
+		runFn: () => {
+			let n = cacheRuns.Inc()
+			starts.Push("cache")
+			if n == 1 {
+				time.SleepMillis(15)
+				return false
+			}
+			true
+		}
+		maxRestarts: 3
+		windowMs: 10000
+		baseBackoffMs: 10
+		maxBackoffMs: 30
+		stopFn: .Some(=> { stops.Push("cache") })
+	}) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("AddChild cache failed: " + e.ToString())
+			return
+		}
+	}
+
+	// Downstream child "api": succeeds immediately on each start; must be restarted when "cache" fails.
+	match sup.AddChild(ChildSpec{
+		name: "api"
+		runFn: () => {
+			_ = apiRuns.Inc()
+			starts.Push("api")
+			true
+		}
+		maxRestarts: 3
+		windowMs: 10000
+		baseBackoffMs: 10
+		maxBackoffMs: 30
+		stopFn: .Some(=> { stops.Push("api") })
+	}) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("AddChild api failed: " + e.ToString())
+			return
+		}
+	}
+
+	match sup.Start() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Start failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(WaitUntilCounterAtLeast(cacheRuns, 2, 2000), true)
+	t.Equal(WaitUntilCounterAtLeast(apiRuns, 2, 2000), true)
+	t.Equal(WaitUntilState(sup, 1, .Stopped, 2000), true)
+	t.Equal(WaitUntilState(sup, 2, .Stopped, 2000), true)
+
+	// Upstream "db" must still have run ONLY ONCE with 0 restarts and still be Running!
+	let midSt = sup.Status()
+	t.Equal(midSt.children[0].state.ToString(), "Running")
+	t.Equal(midSt.children[0].restarts, 0 as I64)
+	t.Equal(midSt.children[1].restarts, 1 as I64)
+	t.Equal(midSt.children[2].restarts, 1 as I64)
+	t.Equal(dbRuns.Get(), 1 as I64)
+
+	// Release "db" and stop cleanly.
+	_ = dbDone.TrySend(true)
+	sup.Stop()
+	t.Equal(dbRuns.Get(), 1 as I64)
+
+	// Verify stop order: during cascade, "api" stopped before "cache", and "db" only stopped at final shutdown.
+	let stopOrder = stops.Snapshot()
+	t.Equal(stopOrder.Len() >= 3, true)
+	t.Equal(stopOrder[0], "api")
+	t.Equal(stopOrder[stopOrder.Len() - 1], "db")
+}
+
+@Test
+fun TestRestForOneIntensityTripLeavesUpstreamHealthy(t: ^testing.Test) {
+	let sup = Supervisor.NewRestForOne()
+	let upstreamRuns = AtomicCounter.New()
+	let releaseUp = Channel[Bool].New(1)
+
+	match sup.AddChild(ChildSpec{
+		name: "upstream"
+		runFn: () => {
+			_ = upstreamRuns.Inc()
+			_ = releaseUp.RecvTimeoutMs(1500)
+			true
+		}
+		maxRestarts: 2
+		windowMs: 60000
+		baseBackoffMs: 5
+		maxBackoffMs: 20
+	}) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("AddChild upstream failed: " + e.ToString())
+			return
+		}
+	}
+	match sup.AddChild(ChildSpec{
+		name: "middle-crasher"
+		runFn: () => false
+		maxRestarts: 1
+		windowMs: 60000
+		baseBackoffMs: 5
+		maxBackoffMs: 15
+	}) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("AddChild middle-crasher failed: " + e.ToString())
+			return
+		}
+	}
+	match sup.AddChild(ChildSpec{
+		name: "downstream"
+		runFn: () => true
+		maxRestarts: 2
+		windowMs: 60000
+		baseBackoffMs: 5
+		maxBackoffMs: 15
+	}) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("AddChild downstream failed: " + e.ToString())
+			return
+		}
+	}
+	match sup.Start() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Start failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(WaitUntilState(sup, 1, .Tripped, 2000), true)
+	let st = sup.Status()
+	t.Equal(st.running, true)
+	t.Equal(st.children[0].state.ToString(), "Running")
+	t.Equal(st.children[0].restarts, 0 as I64)
+	t.Equal(st.children[1].state.ToString(), "Tripped")
+	t.Equal(st.children[1].restarts, 1 as I64)
+	t.Equal(st.children[2].state.ToString(), "Stopped")
+	t.Equal(upstreamRuns.Get(), 1 as I64)
+
+	_ = releaseUp.TrySend(true)
+	sup.Stop()
+}
+
+@Test
+fun TestRestartStormIntensityBreakerNoSpin(t: ^testing.Test) {
+	let sup = Supervisor.New(.OneForOne)
+	let runs = AtomicCounter.New()
+	match sup.AddChild(ChildSpec{
+		name: "zero-backoff-storm"
+		runFn: () => {
+			_ = runs.Inc()
+			false
+		}
+		maxRestarts: 5
+		windowMs: 60000
+		baseBackoffMs: 0
+		maxBackoffMs: 0
+	}) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("AddChild failed: " + e.ToString())
+			return
+		}
+	}
+	let start = time.Instant.Now()
+	match sup.Start() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Start failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(WaitUntilState(sup, 0, .Tripped, 2000), true)
+	let elapsedMs = start.Elapsed().AsMillis()
+	t.Equal(elapsedMs < 1000, true)
+	let st = sup.Status()
+	t.Equal(st.children[0].state.ToString(), "Tripped")
+	t.Equal(st.children[0].restarts, 5 as I64)
+	t.Equal(runs.Get(), 6 as I64)
+	// Wait briefly to guarantee zero infinite spin after tripping.
+	time.SleepMillis(30)
+	t.Equal(runs.Get(), 6 as I64)
+	sup.Stop()
+}

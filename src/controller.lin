@@ -40,15 +40,59 @@ struct PendingBackoff {
 	isGroup: Bool
 }
 
+enum InternalStrategy {
+	OneForOne
+	OneForAll
+	RestForOne
+}
+
+def InternalStrategy: Eq, ToString {
+	pub fun Eq(self, other: InternalStrategy) -> Bool {
+		match .(self, other) {
+			.(.OneForOne, .OneForOne) => true
+			.(.OneForAll, .OneForAll) => true
+			.(.RestForOne, .RestForOne) => true
+			_ => false
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.OneForOne => "OneForOne"
+			.OneForAll => "OneForAll"
+			.RestForOne => "RestForOne"
+		}
+	}
+}
+
+fun ToInternalStrategy(s: RestartStrategy) -> InternalStrategy {
+	match s {
+		.OneForOne => .OneForOne
+		.OneForAll => .OneForAll
+	}
+}
+
 struct SupervisorState {
 	strategy: RestartStrategy
+	internalStrategy: InternalStrategy
 	limits: SupervisorLimits
 	running: Bool
 	generation: I64
 	children: List[ChildEntry]
 	ctrlStopCh: ?Channel[Bool]
 	ctrlTask: ?Task[Unit]
+	stopDoneCh: ?Channel[Bool]
 	logger: ?LifecycleLogger
+}
+
+fun SaturatingAddMs(nowMs: I64, deltaMs: I64) -> I64 {
+	if deltaMs <= 0 {
+		return nowMs
+	}
+	if nowMs > SUP_I64_MAX - deltaMs {
+		return SUP_I64_MAX
+	}
+	nowMs + deltaMs
 }
 
 fun IsStopped(ch: Channel[Bool]) -> Bool {
@@ -175,13 +219,41 @@ fun StopSingleHandle(sup: Supervisor, idx: I64, spec: ChildSpec, handle: ChildHa
 	h
 }
 
-/// Stops all children in strict LIFO reverse order (`n - 1` down to `0`).
-fun StopAllLifo(sup: Supervisor, specs: List[ChildSpec], handles: List[ChildHandle], callStopFn: Bool) {
+/// Stops children in range `[fromIdx, specs.Len() - 1]` in strict LIFO reverse order.
+fun StopRangeLifo(sup: Supervisor, specs: List[ChildSpec], handles: List[ChildHandle], fromIdx: I64, callStopFn: Bool) {
+	let start = if fromIdx < 0 { 0 } else { fromIdx }
 	var i = specs.Len() - 1
-	for i >= 0 {
+	for i >= start {
 		let updated = StopSingleHandle(sup, i, specs[i], handles[i], callStopFn)
 		handles.Set(i, updated)
 		i -= 1
+	}
+}
+
+/// Stops all children in strict LIFO reverse order (`n - 1` down to `0`).
+fun StopAllLifo(sup: Supervisor, specs: List[ChildSpec], handles: List[ChildHandle], callStopFn: Bool) {
+	StopRangeLifo(sup, specs, handles, 0, callStopFn)
+}
+
+fun RestartRange(
+	sup: Supervisor,
+	specs: List[ChildSpec],
+	handles: List[ChildHandle],
+	childGens: List[I64],
+	fromIdx: I64,
+	eventCh: Channel[ChildEvent],
+	logger: ?LifecycleLogger,
+	msg: String,
+) {
+	var k = if fromIdx < 0 { 0 } else { fromIdx }
+	for k < specs.Len() {
+		let nextGen = childGens[k] + 1
+		childGens.Set(k, nextGen)
+		let restarts = IncrementChildRestarts(sup, k, .Running)
+		let h = SpawnChildAt(sup, k, nextGen, specs[k], eventCh)
+		handles.Set(k, h)
+		EmitLog(logger, .Info, msg, specs[k].name, restarts)
+		k += 1
 	}
 }
 
@@ -207,7 +279,7 @@ fun RestartGroup(
 
 fun RunController(
 	sup: Supervisor,
-	strategy: RestartStrategy,
+	strategy: InternalStrategy,
 	ctrlStopCh: Channel[Bool],
 	specs: List[ChildSpec],
 	startGen: I64,
@@ -253,9 +325,14 @@ fun RunController(
 		}
 
 		if groupBackoff.active && MonotonicNowMs() >= groupBackoff.dueMs {
+			let startFrom = groupBackoff.idx
 			groupBackoff.active = false
-			groupGen += 1
-			RestartGroup(sup, specs, handles, childGens, groupGen, eventCh, logger)
+			if strategy == .OneForAll {
+				groupGen += 1
+				RestartGroup(sup, specs, handles, childGens, groupGen, eventCh, logger)
+			} else if strategy == .RestForOne {
+				RestartRange(sup, specs, handles, childGens, startFrom, eventCh, logger, "child restarted (RestForOne)")
+			}
 		}
 
 		if strategy == .OneForOne {
@@ -338,9 +415,85 @@ fun RunController(
 											active: true
 											idx: ev.idx
 											gen: ev.gen
-											dueMs: nowMs + decision.backoffMs
+											dueMs: SaturatingAddMs(nowMs, decision.backoffMs)
 											isGroup: false
 										})
+									}
+								}
+							}
+						}
+					} else if strategy == .RestForOne {
+						if ev.gen != childGens[ev.idx] {
+							continue
+						}
+						match ev.kind {
+							.ExitedClean => {
+								handles.Set(ev.idx, StopSingleHandle(sup, ev.idx, specs[ev.idx], handles[ev.idx], true))
+								MarkStoppedUnlessTripped(sup, ev.idx)
+								EmitLog(logger, .Info, "child exited cleanly", specs[ev.idx].name, 0)
+							}
+							.Failed => {
+								let nowMs = MonotonicNowMs()
+								let decision = RecordFailureLocked(sup, ev.idx, nowMs)
+								var g = ev.idx
+								for g < n {
+									childGens.Set(g, childGens[g] + 1)
+									g += 1
+								}
+								StopRangeLifo(sup, specs, handles, ev.idx, true)
+								if decision.tripped {
+									SetChildState(sup, ev.idx, .Tripped)
+									if groupBackoff.active && groupBackoff.idx >= ev.idx {
+										groupBackoff.active = false
+									}
+									EmitLog(
+										logger,
+										.Warn,
+										"RestForOne child tripped restart intensity limit",
+										specs[ev.idx].name,
+										decision.restartsInWindow,
+									)
+								} else {
+									var k = ev.idx
+									for k < n {
+										SetChildState(sup, k, .Restarting)
+										k += 1
+									}
+									EmitLog(
+										logger,
+										.Warn,
+										"RestForOne downstream restart scheduled",
+										specs[ev.idx].name,
+										decision.restartsInWindow,
+									)
+									let fromIdx = if groupBackoff.active && groupBackoff.idx < ev.idx {
+										groupBackoff.idx
+									} else {
+										ev.idx
+									}
+									if decision.backoffMs <= 0 && !groupBackoff.active {
+										if IsStopped(ctrlStopCh) {
+											stopRequested = true
+											break
+										}
+										RestartRange(
+											sup,
+											specs,
+											handles,
+											childGens,
+											fromIdx,
+											eventCh,
+											logger,
+											"child restarted (RestForOne)",
+										)
+									} else {
+										groupBackoff = PendingBackoff{
+											active: true
+											idx: fromIdx
+											gen: 0
+											dueMs: SaturatingAddMs(nowMs, decision.backoffMs)
+											isGroup: true
+										}
 									}
 								}
 							}
@@ -363,7 +516,7 @@ fun RunController(
 								groupGen += 1
 								StopAllLifo(sup, specs, handles, true)
 								if decision.tripped {
-									SetChildState(sup, ev.idx, .Tripped)
+									MarkChildTrippedAndStopSupervisor(sup, ev.idx)
 									EmitLog(
 										logger,
 										.Warn,
@@ -372,7 +525,6 @@ fun RunController(
 										decision.restartsInWindow,
 									)
 									groupTripped = true
-									MarkSupervisorStopped(sup)
 								} else {
 									var k: I64 = 0
 									for k < n {
@@ -398,7 +550,7 @@ fun RunController(
 											active: true
 											idx: ev.idx
 											gen: groupGen
-											dueMs: nowMs + decision.backoffMs
+											dueMs: SaturatingAddMs(nowMs, decision.backoffMs)
 											isGroup: true
 										}
 									}
