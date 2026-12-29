@@ -4,8 +4,8 @@ version = 1
 [[package]]
 name = "resilience"
 git = "https://github.com/lin-community/resilience.git"
-requested = "version:>=0.1.0"
-rev = "beb162080e2d274cd3943d3a9aaca457d9bf73c5"
+requested = "version:>=0.1.5"
+rev = "88aa585751f9c4ecad18e2897762846e71236a32"
 pkg = "lin-community/resilience"
-version = "0.1.2"
+version = "0.1.5"
 registry = "https://linlang-dev.github.io/packages"

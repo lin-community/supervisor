@@ -1,160 +1,155 @@
-//! OTP-style coroutine and task supervisor (`OneForOne` / `OneForAll`).
+//! OTP-style coroutine and task supervisor (`OneForOne` / `OneForAll` / `RestForOne`).
 //!
 //! Architecture invariants:
-//! - C7: `Supervisor` holds a heap-boxed `^SupervisorState` plus a sibling
-//!   `Channel[Bool](1)` lock handle so copies share both safely.
-//! - C4: Mutual exclusion uses `Channel[Bool](1)` (never spinlocks).
+//! - C7: `Supervisor` holds a shared `Mutex[SupervisorState]` handle so copies
+//!   safely share the underlying state and lock.
+//! - C4: Mutual exclusion uses built-in `Mutex[SupervisorState]` (never spinlocks).
 //! - C2: No early `return` inside non-Unit `spawn` closures.
 //! - P8: ALL user callbacks (`runFn`, `healthFn`, `stopFn`, and optional
 //!   `LifecycleLogger` emission) execute completely outside the lock.
-//! - LIFO shutdown: `Stop()` and `OneForAll` cascade stop shut children down in
-//!   strict reverse registration order (`n - 1` down to `0`).
+//! - LIFO shutdown: `Stop()`, `OneForAll`, and `RestForOne` cascade stop shut
+//!   children down in strict reverse registration order (`n - 1` down to `0`).
+
+const NAME_INDEX_THRESHOLD: I64 = 8
+
+let SUP_COMPAT_LOCK: Channel[Bool] = Channel[Bool].New(0)
 
 /// Concurrency-safe OTP-style supervisor handle.
 ///
-/// Copying a `Supervisor` shares the underlying boxed state and sibling lock.
+/// Copying a `Supervisor` shares the underlying mutex-protected state.
 pub struct Supervisor {
 	state: ^SupervisorState
 	lock: Channel[Bool]
 }
 
-fun LockSup(sup: Supervisor) {
-	let ch = sup.lock
-	_ = <-ch
-}
-
-fun UnlockSup(sup: Supervisor) {
-	let ch = sup.lock
-	_ = ch.TrySend(true)
+@Inline
+fun SupMu(sup: Supervisor) -> Mutex[SupervisorCore] {
+	(*sup.state).mu
 }
 
 fun GetLoggerSnapshot(sup: Supervisor) -> ?LifecycleLogger {
-	LockSup(sup)
-	defer {
-		UnlockSup(sup)
-	}
-	(*sup.state).logger
+	SupMu(sup).With(st => st.logger)
 }
 
 fun SetChildState(sup: Supervisor, idx: I64, state: ChildState) {
-	LockSup(sup)
-	defer {
-		UnlockSup(sup)
+	SupMu(sup).With { st =>
+		let statuses = st.statuses
+		if idx >= 0 && idx < statuses.Len() {
+			var cur = statuses[idx]
+			cur.state = state
+			statuses.Set(idx, cur)
+		}
 	}
-	let st = sup.state
-	if idx < 0 || idx >= (*st).children.Len() {
-		return
-	}
-	var entry = (*st).children[idx]
-	entry.state = state
-	(*st).children.Set(idx, entry)
 }
 
 fun IncrementChildRestarts(sup: Supervisor, idx: I64, newState: ChildState) -> I64 {
-	LockSup(sup)
-	defer {
-		UnlockSup(sup)
+	SupMu(sup).With { st =>
+		let statuses = st.statuses
+		var restarts: I64 = 0
+		if idx >= 0 && idx < statuses.Len() {
+			var cur = statuses[idx]
+			cur.restarts += 1
+			cur.state = newState
+			restarts = cur.restarts
+			statuses.Set(idx, cur)
+		}
+		restarts
 	}
-	let st = sup.state
-	if idx < 0 || idx >= (*st).children.Len() {
-		return 0
-	}
-	var entry = (*st).children[idx]
-	entry.restarts += 1
-	entry.state = newState
-	let restarts = entry.restarts
-	(*st).children.Set(idx, entry)
-	restarts
 }
 
 fun RecordFailureLocked(sup: Supervisor, idx: I64, nowMs: I64) -> RestartDecision {
-	LockSup(sup)
-	defer {
-		UnlockSup(sup)
+	SupMu(sup).With { st =>
+		let records = st.records
+		var rec = records[idx]
+		let decision = rec.tracker.RecordFailureAt(nowMs)
+		records.Set(idx, rec)
+		decision
 	}
-	let st = sup.state
-	var entry = (*st).children[idx]
-	let decision = entry.tracker.RecordFailureAt(nowMs)
-	(*st).children.Set(idx, entry)
-	decision
 }
 
 fun MarkStoppedUnlessTripped(sup: Supervisor, idx: I64) {
-	LockSup(sup)
-	defer {
-		UnlockSup(sup)
-	}
-	let st = sup.state
-	if idx < 0 || idx >= (*st).children.Len() {
-		return
-	}
-	var entry = (*st).children[idx]
-	if entry.state != .Tripped {
-		entry.state = .Stopped
-		(*st).children.Set(idx, entry)
+	SupMu(sup).With { st =>
+		let statuses = st.statuses
+		if idx >= 0 && idx < statuses.Len() {
+			var cur = statuses[idx]
+			if cur.state != .Tripped {
+				cur.state = .Stopped
+				statuses.Set(idx, cur)
+			}
+		}
 	}
 }
 
 fun MarkSupervisorStopped(sup: Supervisor) {
-	LockSup(sup)
-	defer {
-		UnlockSup(sup)
+	SupMu(sup).With { st =>
+		st.running = false
 	}
-	(*sup.state).running = false
 }
 
 fun MarkChildTrippedAndStopSupervisor(sup: Supervisor, idx: I64) {
-	LockSup(sup)
-	defer {
-		UnlockSup(sup)
+	SupMu(sup).With { st =>
+		let statuses = st.statuses
+		if idx >= 0 && idx < statuses.Len() {
+			var cur = statuses[idx]
+			cur.state = .Tripped
+			statuses.Set(idx, cur)
+		}
+		st.running = false
 	}
-	let st = sup.state
-	if idx >= 0 && idx < (*st).children.Len() {
-		var entry = (*st).children[idx]
-		entry.state = .Tripped
-		(*st).children.Set(idx, entry)
+}
+
+fun NewSupervisorState(
+	strategy: RestartStrategy,
+	internalStrategy: InternalStrategy,
+	limits: SupervisorLimits,
+) -> ^SupervisorState {
+	box SupervisorState{
+		mu: Mutex[SupervisorCore].New(SupervisorCore{
+			strategy: strategy
+			internalStrategy: internalStrategy
+			limits: limits
+			running: false
+			generation: 0
+			records: []
+			statuses: []
+			childNames: .None
+			ctrlStopCh: .None
+			ctrlTask: .None
+			stopDoneCh: .None
+			logger: .None
+		})
 	}
-	(*st).running = false
+}
+
+enum StartStep {
+	WaitPending(Channel[Bool])
+	ErrAlreadyRunning
+	CleanupOld(?Channel[Bool], ?Task[Unit], Channel[Bool])
+	Started
+}
+
+enum StopStep {
+	Done
+	WaitPending(Channel[Bool])
+	JoinOld(?Channel[Bool], ?Task[Unit], Channel[Bool])
 }
 
 def Supervisor {
 	/// Creates a new supervisor with the given `RestartStrategy` and default limits.
 	pub fun New(strategy: RestartStrategy) -> Supervisor {
-		let state = box SupervisorState{
-			strategy: strategy
-			internalStrategy: ToInternalStrategy(strategy)
-			limits: SupervisorLimits.Default()
-			running: false
-			generation: 0
-			children: []
-			ctrlStopCh: .None
-			ctrlTask: .None
-			stopDoneCh: .None
-			logger: .None
+		Supervisor{
+			state: NewSupervisorState(strategy, ToInternalStrategy(strategy), SupervisorLimits.Default())
+			lock: SUP_COMPAT_LOCK
 		}
-		let lock = Channel[Bool].New(1)
-		_ = lock.TrySend(true)
-		Supervisor{ state: state; lock: lock }
 	}
 
 	/// Creates a new supervisor with explicit resource limits.
 	pub fun NewWithLimits(strategy: RestartStrategy, limits: SupervisorLimits) -> Supervisor ! SupervisorError {
 		try limits.Validate()
-		let state = box SupervisorState{
-			strategy: strategy
-			internalStrategy: ToInternalStrategy(strategy)
-			limits: limits
-			running: false
-			generation: 0
-			children: []
-			ctrlStopCh: .None
-			ctrlTask: .None
-			stopDoneCh: .None
-			logger: .None
-		}
-		let lock = Channel[Bool].New(1)
-		_ = lock.TrySend(true)
-		.Ok(Supervisor{ state: state; lock: lock })
+		.Ok(Supervisor{
+			state: NewSupervisorState(strategy, ToInternalStrategy(strategy), limits)
+			lock: SUP_COMPAT_LOCK
+		})
 	}
 
 	/// Creates a new Erlang/OTP `RestForOne` supervisor with default limits.
@@ -162,80 +157,44 @@ def Supervisor {
 	/// When a child fails, the failing child and all children registered after it are stopped
 	/// in LIFO order and restarted in FIFO order, leaving earlier upstream children untouched.
 	pub fun NewRestForOne() -> Supervisor {
-		let state = box SupervisorState{
-			strategy: .OneForOne
-			internalStrategy: .RestForOne
-			limits: SupervisorLimits.Default()
-			running: false
-			generation: 0
-			children: []
-			ctrlStopCh: .None
-			ctrlTask: .None
-			stopDoneCh: .None
-			logger: .None
+		Supervisor{
+			state: NewSupervisorState(.OneForOne, .RestForOne, SupervisorLimits.Default())
+			lock: SUP_COMPAT_LOCK
 		}
-		let lock = Channel[Bool].New(1)
-		_ = lock.TrySend(true)
-		Supervisor{ state: state; lock: lock }
 	}
 
 	/// Creates a new Erlang/OTP `RestForOne` supervisor with explicit resource limits.
 	pub fun NewRestForOneWithLimits(limits: SupervisorLimits) -> Supervisor ! SupervisorError {
 		try limits.Validate()
-		let state = box SupervisorState{
-			strategy: .OneForOne
-			internalStrategy: .RestForOne
-			limits: limits
-			running: false
-			generation: 0
-			children: []
-			ctrlStopCh: .None
-			ctrlTask: .None
-			stopDoneCh: .None
-			logger: .None
-		}
-		let lock = Channel[Bool].New(1)
-		_ = lock.TrySend(true)
-		.Ok(Supervisor{ state: state; lock: lock })
+		.Ok(Supervisor{
+			state: NewSupervisorState(.OneForOne, .RestForOne, limits)
+			lock: SUP_COMPAT_LOCK
+		})
 	}
 
 	/// Returns the canonical name of the active restart strategy (`"OneForOne"`, `"OneForAll"`, or `"RestForOne"`).
 	pub fun StrategyName(self) -> String {
-		LockSup(self)
-		defer {
-			UnlockSup(self)
-		}
-		(*self.state).internalStrategy.ToString()
+		SupMu(self).With(st => st.internalStrategy.ToString())
 	}
 
 	/// Attaches an optional `LifecycleLogger` callback for lifecycle event reporting.
 	///
 	/// Log emission always runs outside the supervisor lock.
 	pub fun WithLogger(self, logger: LifecycleLogger) -> Supervisor {
-		LockSup(self)
-		defer {
-			UnlockSup(self)
+		SupMu(self).With { st =>
+			st.logger = .Some(logger)
 		}
-		(*self.state).logger = .Some(logger)
 		self
 	}
 
 	/// Returns the configured restart strategy.
 	pub fun Strategy(self) -> RestartStrategy {
-		LockSup(self)
-		defer {
-			UnlockSup(self)
-		}
-		(*self.state).strategy
+		SupMu(self).With(st => st.strategy)
 	}
 
 	/// Returns the number of registered children.
 	pub fun ChildCount(self) -> I64 {
-		LockSup(self)
-		defer {
-			UnlockSup(self)
-		}
-		(*self.state).children.Len()
+		SupMu(self).With(st => st.statuses.Len())
 	}
 
 	/// Registers a child specification before `Start()`.
@@ -244,101 +203,125 @@ def Supervisor {
 	/// `SupervisorLimits.maxChildren`, or calls made while the supervisor is running.
 	pub fun AddChild(self, spec: ChildSpec) -> Unit ! SupervisorError {
 		try ValidateChildSpec(spec)
-		LockSup(self)
-		defer {
-			UnlockSup(self)
-		}
-		let st = self.state
-		if (*st).running {
-			return .Err(SupervisorError.New(.AlreadyRunning, "cannot add child while supervisor is running"))
-		}
-		if (*st).children.Len() >= (*st).limits.maxChildren {
-			return .Err(SupervisorError.New(.LimitExceeded, "supervisor maxChildren limit exceeded"))
-		}
-		var i: I64 = 0
-		for i < (*st).children.Len() {
-			if (*st).children[i].spec.name == spec.name {
-				return .Err(SupervisorError.New(.DuplicateChild, "duplicate child name: " + spec.name))
+		SupMu(self).With { st =>
+			if st.running {
+				return .Err(SupervisorError.New(.AlreadyRunning, "cannot add child while supervisor is running"))
 			}
-			i += 1
+			let statuses = st.statuses
+			let n = statuses.Len()
+			if n >= st.limits.maxChildren {
+				return .Err(SupervisorError.New(.LimitExceeded, "supervisor maxChildren limit exceeded"))
+			}
+			match st.childNames {
+				.Some(nameSet) => {
+					let prevLen = nameSet.Len()
+					nameSet.Set(spec.name, true)
+					if nameSet.Len() == prevLen {
+						return .Err(SupervisorError.New(.DuplicateChild, "duplicate child name: " + spec.name))
+					}
+				}
+				.None => {
+					var i: I64 = 0
+					for i < n {
+						if statuses[i].name == spec.name {
+							return .Err(SupervisorError.New(.DuplicateChild, "duplicate child name: " + spec.name))
+						}
+						i += 1
+					}
+					if n + 1 >= NAME_INDEX_THRESHOLD {
+						let nameSet = Map[String, Bool].WithCapacity(n + 8)
+						var j: I64 = 0
+						for j < n {
+							nameSet.Set(statuses[j].name, true)
+							j += 1
+						}
+						nameSet.Set(spec.name, true)
+						st.childNames = .Some(nameSet)
+					}
+				}
+			}
+			let tracker = RestartTracker.New(spec.maxRestarts, spec.windowMs, spec.baseBackoffMs, spec.maxBackoffMs)
+			st.records.Push(ChildRecord{ spec: spec; tracker: tracker })
+			statuses.Push(ChildStatus{ name: spec.name; state: .Pending; restarts: 0 })
+			.Ok(.())
 		}
-		let tracker = RestartTracker.New(spec.maxRestarts, spec.windowMs, spec.baseBackoffMs, spec.maxBackoffMs)
-		(*st).children.Push(ChildEntry{
-			spec: spec
-			state: .Pending
-			restarts: 0
-			tracker: tracker
-		})
-		.Ok(.())
 	}
 
 	/// Starts supervising all registered children.
 	///
 	/// Returns `.Err` if the supervisor is already running.
 	pub fun Start(self) -> Unit ! SupervisorError {
-		let st = self.state
+		let mu = SupMu(self)
 		for true {
-			LockSup(self)
-			if let .Some(pendingStop) = (*st).stopDoneCh {
-				UnlockSup(self)
-				_ = <-pendingStop
-				continue
+			let step = mu.With { st =>
+				if let .Some(pendingStop) = st.stopDoneCh {
+					return StartStep.WaitPending(pendingStop)
+				}
+				if st.running {
+					return StartStep.ErrAlreadyRunning
+				}
+				let oldTask = st.ctrlTask
+				let oldStop = st.ctrlStopCh
+				if oldTask.IsSome() || oldStop.IsSome() {
+					let doneCh = Channel[Bool].New(1)
+					st.ctrlTask = .None
+					st.ctrlStopCh = .None
+					st.stopDoneCh = .Some(doneCh)
+					return StartStep.CleanupOld(oldStop, oldTask, doneCh)
+				}
+				st.running = true
+				st.generation += 1
+				let startGen = st.generation
+				let strategy = st.internalStrategy
+				let records = st.records
+				let statuses = st.statuses
+				let n = records.Len()
+				let specs = List[ChildSpec].WithCapacity(n)
+				var i: I64 = 0
+				for i < n {
+					var cur = statuses[i]
+					cur.state = .Running
+					cur.restarts = 0
+					statuses.Set(i, cur)
+					var rec = records[i]
+					rec.tracker.Reset()
+					records.Set(i, rec)
+					specs.Push(rec.spec)
+					i += 1
+				}
+				let ctrlStopCh = Channel[Bool].New(1)
+				let task = spawn RunController(self, strategy, ctrlStopCh, specs, startGen)
+				st.ctrlStopCh = .Some(ctrlStopCh)
+				st.ctrlTask = .Some(task)
+				StartStep.Started
 			}
-			if (*st).running {
-				UnlockSup(self)
-				return .Err(SupervisorError.New(.AlreadyRunning, "supervisor is already running"))
-			}
-			let oldTask = (*st).ctrlTask
-			let oldStop = (*st).ctrlStopCh
-			if oldTask.IsSome() || oldStop.IsSome() {
-				let doneCh = Channel[Bool].New(1)
-				(*st).ctrlTask = .None
-				(*st).ctrlStopCh = .None
-				(*st).stopDoneCh = .Some(doneCh)
-				UnlockSup(self)
-
-				match oldStop {
-					.None => {}
-					.Some(ch) => {
-						var stopCh = ch
-						CloseStopChannel(var stopCh)
+			match step {
+				.WaitPending(pendingStop) => {
+					_ = <-pendingStop
+				}
+				.ErrAlreadyRunning => {
+					return .Err(SupervisorError.New(.AlreadyRunning, "supervisor is already running"))
+				}
+				.CleanupOld(oldStop, oldTask, doneCh) => {
+					match oldStop {
+						.None => {}
+						.Some(ch) => {
+							var stopCh = ch
+							CloseStopChannel(var stopCh)
+						}
 					}
+					match oldTask {
+						.None => {}
+						.Some(t) => t.Join()
+					}
+					mu.With { st =>
+						st.stopDoneCh = .None
+					}
+					var closeDone = doneCh
+					closeDone.Close()
 				}
-				match oldTask {
-					.None => {}
-					.Some(t) => t.Join()
-				}
-
-				LockSup(self)
-				(*st).stopDoneCh = .None
-				UnlockSup(self)
-				var closeDone = doneCh
-				closeDone.Close()
-				continue
+				.Started => return .Ok(.())
 			}
-
-			(*st).running = true
-			(*st).generation += 1
-			let startGen = (*st).generation
-			let strategy = (*st).internalStrategy
-			let n = (*st).children.Len()
-			let specs = List[ChildSpec].WithCapacity(n)
-			var i: I64 = 0
-			for i < n {
-				var entry = (*st).children[i]
-				entry.state = .Running
-				entry.restarts = 0
-				entry.tracker.Reset()
-				(*st).children.Set(i, entry)
-				specs.Push(entry.spec)
-				i += 1
-			}
-			let ctrlStopCh = Channel[Bool].New(1)
-			let task = spawn RunController(self, strategy, ctrlStopCh, specs, startGen)
-			(*st).ctrlStopCh = .Some(ctrlStopCh)
-			(*st).ctrlTask = .Some(task)
-			UnlockSup(self)
-			return .Ok(.())
 		}
 		.Ok(.())
 	}
@@ -349,49 +332,52 @@ def Supervisor {
 	/// concurrently from multiple coroutines. All `stopFn` callbacks execute
 	/// outside the supervisor lock.
 	pub fun Stop(self) {
-		let st = self.state
+		let mu = SupMu(self)
 		for true {
-			LockSup(self)
-			let ctrlStop = (*st).ctrlStopCh
-			let ctrlTask = (*st).ctrlTask
-			if ctrlStop.IsNone() && ctrlTask.IsNone() {
-				(*st).running = false
-				let pendingStop = (*st).stopDoneCh
-				UnlockSup(self)
-				match pendingStop {
-					.None => return
-					.Some(waitCh) => {
-						_ = <-waitCh
-						return
+			let step = mu.With { st =>
+				let ctrlStop = st.ctrlStopCh
+				let ctrlTask = st.ctrlTask
+				if ctrlStop.IsNone() && ctrlTask.IsNone() {
+					st.running = false
+					match st.stopDoneCh {
+						.None => return StopStep.Done
+						.Some(waitCh) => return StopStep.WaitPending(waitCh)
 					}
 				}
+				let doneCh = Channel[Bool].New(1)
+				st.running = false
+				st.generation += 1
+				st.ctrlStopCh = .None
+				st.ctrlTask = .None
+				st.stopDoneCh = .Some(doneCh)
+				StopStep.JoinOld(ctrlStop, ctrlTask, doneCh)
 			}
-			let doneCh = Channel[Bool].New(1)
-			(*st).running = false
-			(*st).generation += 1
-			(*st).ctrlStopCh = .None
-			(*st).ctrlTask = .None
-			(*st).stopDoneCh = .Some(doneCh)
-			UnlockSup(self)
-
-			match ctrlStop {
-				.None => {}
-				.Some(ch) => {
-					var stopCh = ch
-					CloseStopChannel(var stopCh)
+			match step {
+				.Done => return
+				.WaitPending(waitCh) => {
+					_ = <-waitCh
+					return
+				}
+				.JoinOld(ctrlStop, ctrlTask, doneCh) => {
+					match ctrlStop {
+						.None => {}
+						.Some(ch) => {
+							var stopCh = ch
+							CloseStopChannel(var stopCh)
+						}
+					}
+					match ctrlTask {
+						.None => {}
+						.Some(t) => t.Join()
+					}
+					mu.With { st =>
+						st.stopDoneCh = .None
+					}
+					var closeDone = doneCh
+					closeDone.Close()
+					return
 				}
 			}
-			match ctrlTask {
-				.None => {}
-				.Some(t) => t.Join()
-			}
-
-			LockSup(self)
-			(*st).stopDoneCh = .None
-			UnlockSup(self)
-			var closeDone = doneCh
-			closeDone.Close()
-			return
 		}
 	}
 
@@ -399,18 +385,20 @@ def Supervisor {
 	///
 	/// Returns `true` when every configured probe reports healthy (or none exist).
 	pub fun RunHealthChecks(self) -> Bool {
-		let probes = List[() -> Bool].New()
-		LockSup(self)
-		let st = self.state
-		var i: I64 = 0
-		for i < (*st).children.Len() {
-			match (*st).children[i].spec.healthFn {
-				.None => {}
-				.Some(fn) => probes.Push(fn)
+		let probes: List[() -> Bool] = SupMu(self).With { st =>
+			let out: List[() -> Bool] = []
+			let records = st.records
+			let n = records.Len()
+			var i: I64 = 0
+			for i < n {
+				match records[i].spec.healthFn {
+					.None => {}
+					.Some(fn) => out.Push(fn)
+				}
+				i += 1
 			}
-			i += 1
+			out
 		}
-		UnlockSup(self)
 
 		var allHealthy = true
 		var p: I64 = 0
@@ -426,19 +414,16 @@ def Supervisor {
 
 	/// Returns a consistent point-in-time snapshot of the supervisor status.
 	pub fun Status(self) -> SupervisorStatus {
-		LockSup(self)
-		defer {
-			UnlockSup(self)
+		SupMu(self).With { st =>
+			let statuses = st.statuses
+			let n = statuses.Len()
+			let items = List[ChildStatus].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				items.Push(statuses[i])
+				i += 1
+			}
+			SupervisorStatus{ running: st.running; children: items }
 		}
-		let st = self.state
-		let n = (*st).children.Len()
-		let items = List[ChildStatus].WithCapacity(n)
-		var i: I64 = 0
-		for i < n {
-			let entry = (*st).children[i]
-			items.Push(ChildStatus{ name: entry.spec.name; state: entry.state; restarts: entry.restarts })
-			i += 1
-		}
-		SupervisorStatus{ running: (*st).running; children: items }
 	}
 }

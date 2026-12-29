@@ -6,13 +6,6 @@
 
 import std.time
 
-struct ChildEntry {
-	spec: ChildSpec
-	state: ChildState
-	restarts: I64
-	tracker: RestartTracker
-}
-
 enum ChildEventKind {
 	ExitedClean
 	Failed
@@ -72,17 +65,28 @@ fun ToInternalStrategy(s: RestartStrategy) -> InternalStrategy {
 	}
 }
 
-struct SupervisorState {
+struct ChildRecord {
+	spec: ChildSpec
+	tracker: RestartTracker
+}
+
+struct SupervisorCore {
 	strategy: RestartStrategy
 	internalStrategy: InternalStrategy
 	limits: SupervisorLimits
 	running: Bool
 	generation: I64
-	children: List[ChildEntry]
+	records: List[ChildRecord]
+	statuses: List[ChildStatus]
+	childNames: ?Map[String, Bool]
 	ctrlStopCh: ?Channel[Bool]
 	ctrlTask: ?Task[Unit]
 	stopDoneCh: ?Channel[Bool]
 	logger: ?LifecycleLogger
+}
+
+struct SupervisorState {
+	mu: Mutex[SupervisorCore]
 }
 
 fun SaturatingAddMs(nowMs: I64, deltaMs: I64) -> I64 {

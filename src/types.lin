@@ -1,7 +1,5 @@
 //! Public types, limits, and validation for the OTP-style `supervisor` package.
 
-import std.strings
-
 /// Default upper bound on children registered under one supervisor.
 pub const DEFAULT_MAX_CHILDREN: I64 = 4096
 
@@ -157,9 +155,25 @@ pub struct RestartDecision {
 	pub restartsInWindow: I64
 }
 
+/// Returns `true` when `s` contains at least one non-whitespace ASCII byte.
+@NoGC
+@Inline
+fun HasNonWhitespace(s: String) -> Bool {
+	let n = s.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b != 32 as U8 && (b < 9 as U8 || b > 13 as U8) {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
 /// Validates a `ChildSpec` before registration.
 fun ValidateChildSpec(spec: ChildSpec) -> Unit ! SupervisorError {
-	if spec.name.Trim() == "" {
+	if !HasNonWhitespace(spec.name) {
 		return .Err(SupervisorError.New(.InvalidConfig, "child name must not be empty"))
 	}
 	if spec.maxRestarts < 0 {

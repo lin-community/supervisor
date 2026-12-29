@@ -1,5 +1,6 @@
 @file:When(BuildTarget.IS_TEST)
 
+import resilience
 import std.testing
 import std.time
 
@@ -904,4 +905,118 @@ fun TestRestartStormIntensityBreakerNoSpin(t: ^testing.Test) {
 	time.SleepMillis(30)
 	t.Equal(runs.Get(), 6 as I64)
 	sup.Stop()
+}
+
+@Test
+fun TestComputeBackoffParityWithResilience(t: ^testing.Test) {
+	let bases: List[I64] = [-10, 0, 1, 10, 50, 500, 5000, 100000, SUP_I64_MAX]
+	let caps: List[I64] = [-1, 0, 1, 150, 5000, 1000000, SUP_I64_MAX]
+	let attempts: List[I64] = [-5, 0, 1, 2, 3, 4, 10, 29, 30, 31, 63, 100, 1000]
+	for cap in caps {
+		for base in bases {
+			let effCap = if cap < 0 { 0 } else { cap }
+			let effBase = if base < 0 {
+				0
+			} else if base > effCap {
+				effCap
+			} else {
+				base
+			}
+			let policy = resilience.RetryPolicy{
+				maxAttempts: 1
+				baseDelayMs: effBase
+				maxDelayMs: effCap
+				maxElapsedMs: 1
+				backoff: .Exponential
+				jitter: false
+			}
+			for attempt in attempts {
+				let got = ComputeBackoffMs(base, cap, attempt)
+				let expected = policy.ComputeBaseDelayMs(attempt)
+				t.Equal(got, expected)
+			}
+		}
+	}
+}
+
+@Test
+fun TestRestartTrackerRingWrapAndGrowth(t: ^testing.Test) {
+	// maxRestarts = 0 trips immediately without allocating a ring.
+	var zeroTr = RestartTracker.New(0, 1000, 10, 100)
+	let zd = zeroTr.RecordFailureAt(100)
+	t.Equal(zd.shouldRestart, false)
+	t.Equal(zd.tripped, true)
+	t.Equal(zd.restartsInWindow, 0 as I64)
+	t.Equal(zeroTr.ActiveCountAt(100), 0 as I64)
+
+	// maxRestarts = 1 wraps at cap = 1.
+	var oneTr = RestartTracker.New(1, 50, 10, 100)
+	t.Equal(oneTr.RecordFailureAt(100).shouldRestart, true)
+	t.Equal(oneTr.RecordFailureAt(120).tripped, true)
+	t.Equal(oneTr.RecordFailureAt(160).shouldRestart, true)
+	t.Equal(oneTr.ActiveCountAt(170), 1 as I64)
+
+	// maxRestarts = 150 grows dynamically past initial cap 64 -> 128 -> 150 and wraps cleanly.
+	var bigTr = RestartTracker.New(150, 1000, 5, 500)
+	var i: I64 = 0
+	for i < 150 {
+		let d = bigTr.RecordFailureAt(1000 + i * 2)
+		t.Equal(d.shouldRestart, true)
+		t.Equal(d.restartsInWindow, i + 1)
+		i += 1
+	}
+	// 151st failure inside window trips.
+	let tripped = bigTr.RecordFailureAt(1300)
+	t.Equal(tripped.tripped, true)
+	t.Equal(tripped.restartsInWindow, 150 as I64)
+	// Expire the first 41 entries (1000..1080, inclusive since 2080 - 1080 == windowMs) leaving 109 active,
+	// then push 41 more at 2080..2120 (none of 1082..1298 expire until >= 2082, wait: stay at 2081 so none expire!)
+	t.Equal(bigTr.ActiveCountAt(2080), 109 as I64)
+	var j: I64 = 0
+	for j < 41 {
+		let d = bigTr.RecordFailureAt(2080)
+		t.Equal(d.shouldRestart, true)
+		t.Equal(d.restartsInWindow, 110 + j)
+		j += 1
+	}
+	t.Equal(bigTr.RecordFailureAt(2080).tripped, true)
+	// Reset clears count and clock cleanly.
+	bigTr.Reset()
+	t.Equal(bigTr.ActiveCountAt(0), 0 as I64)
+	let postReset = bigTr.RecordFailureAt(0)
+	t.Equal(postReset.shouldRestart, true)
+	t.Equal(postReset.restartsInWindow, 1 as I64)
+}
+
+@Test
+fun TestLargeRegistrationDuplicateIndex(t: ^testing.Test) {
+	let sup = Supervisor.New(.OneForOne)
+	var i: I64 = 0
+	for i < 128 {
+		match sup.AddChild(ChildSpec{ name: "svc-" + i.ToString(); runFn: () => true }) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Fail("AddChild failed at " + i.ToString() + ": " + e.ToString())
+				return
+			}
+		}
+		i += 1
+	}
+	t.Equal(sup.ChildCount(), 128 as I64)
+	// Duplicate registered before Map promotion (< 8).
+	let dupEarly = match sup.AddChild(ChildSpec{ name: "svc-0"; runFn: () => true }) {
+		.Ok(_) => false
+		.Err(e) => e.kind == .DuplicateChild
+	}
+	t.Equal(dupEarly, true)
+	// Duplicate registered after Map promotion (>= 8).
+	let dupLate = match sup.AddChild(ChildSpec{ name: "svc-127"; runFn: () => true }) {
+		.Ok(_) => false
+		.Err(e) => e.kind == .DuplicateChild
+	}
+	t.Equal(dupLate, true)
+	let snap = sup.Status()
+	t.Equal(snap.children.Len(), 128 as I64)
+	t.Equal(snap.children[0].name, "svc-0")
+	t.Equal(snap.children[127].name, "svc-127")
 }

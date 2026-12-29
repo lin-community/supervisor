@@ -10,7 +10,7 @@
 
 ```toml
 [dependencies]
-"lin-community/supervisor" = "0.3.0"
+"lin-community/supervisor" = "0.3.2"
 ```
 
 ## 核心特性
@@ -20,9 +20,9 @@
   - `OneForOne`：仅对失败的子任务执行指数退避与重启。
   - `OneForAll`：先按 LIFO 逆序停止全部子任务，再按 FIFO 顺序重启全部子任务。
 - **指数退避**：直接复用 `resilience.RetryPolicy` 计算延迟，并对溢出与负数输入做安全钳制（`ComputeBackoffMs`）。
-- **重启强度熔断**：滑动窗口 `RestartTracker`（`windowMs` 内最多允许 `maxRestarts` 次重启），摊销 $O(1)$ 过期清理并防御时钟回拨。超限后目标子任务转入 `.Tripped` 状态停止重启。
+- **重启强度熔断**：滑动窗口 `RestartTracker`（`windowMs` 内最多允许 `maxRestarts` 次重启），采用惰性分配的环形缓冲区实现稳态零堆分配，并防御时钟回拨。超限后目标子任务转入 `.Tripped` 状态停止重启。
 - **LIFO 逆序优雅停机**：`Stop()` 通过 `Channel[Bool]` 停止信号立即唤醒控制协程，按注册逆序（`n - 1` 到 `0`）逐个回收子任务并在锁外调用 `stopFn`（每个子任务至多一次），干净退出耗时 `< 500ms`。
-- **并发与回调安全**：`Supervisor` 采用堆箱 `^SupervisorState` + 同级 `Channel[Bool](1)` 信号量锁布局（C4/C7）；所有外部回调（`runFn`、`healthFn`、`stopFn`）及 `LifecycleLogger` 日志回调全程在锁外执行（P8）。
+- **并发与回调安全**：`Supervisor` 采用共享 `Mutex[SupervisorState]` 句柄（C4/C7）结合 SoA 状态快照与混合 O(1) 重名索引；所有外部回调（`runFn`、`healthFn`、`stopFn`）及 `LifecycleLogger` 日志回调全程在锁外执行（P8）。
 - **分配前硬上限**：`SupervisorLimits{ maxChildren: 4096 }` 在注册子任务前校验上限（P3）。
 
 ## 快速开始
@@ -97,14 +97,14 @@ sup.Stop()
 
 ## 性能基准（Performance Baselines）
 
-历史测试命令：`lin bench . --samples 5 --time 200ms`（当前包要求 Lin `>=0.22.0`）：
+在 Apple Silicon（`aarch64-macos`，Lin `0.22.0-rc.1`）下使用 `lin bench . --samples 5 --time 200ms` 实测：
 
-| 基准项 | 中位数（Median） | B/op | Allocs/op |
-| --- | --- | --- | --- |
-| `BenchStatusSnapshot` | `4.4 us` | `304 B` | `2` |
-| `BenchBackoffCompute` | `124.2 ns` | `0 B` | `0` |
-| `BenchRestartDecision` | `758.3 ns` | `39 B` | `0` |
-| `BenchChildRegister100` | `1.5 ms` | `49.7 KB` | `110` |
+| 基准项 | `0.3.1` 基线 | `0.3.2` 优化后 | 加速比 | B/op | Allocs/op |
+| --- | --- | --- | --- | --- | --- |
+| `BenchBackoffCompute` | `25.3 ns` | `8.7 ns` | `2.91x` | `0 B` | `0` |
+| `BenchRestartDecision` | `80.1 ns` (`39 B`) | `28.6 ns` | `2.80x` | `0 B` | `0` |
+| `BenchChildRegister100` | `76.1 us` (`110a`) | `32.3 us` | `2.36x` | `53.8 KB` | `26` |
+| `BenchStatusSnapshot` | `446.0 ns` | `344.4 ns` | `1.29x` | `304 B` | `2` |
 
 ## 已知限制（Known Limitations）
 

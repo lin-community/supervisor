@@ -10,7 +10,7 @@ Built for [Lin](https://github.com/linlang-dev/lin) `>=0.22.0`.
 
 ```toml
 [dependencies]
-"lin-community/supervisor" = "0.3.0"
+"lin-community/supervisor" = "0.3.2"
 ```
 
 ## Features
@@ -20,9 +20,9 @@ Built for [Lin](https://github.com/linlang-dev/lin) `>=0.22.0`.
   - `OneForOne`: restarts only the failing child after exponential backoff.
   - `OneForAll`: stops all children in strict LIFO reverse order and restarts every child in FIFO order.
 - **Exponential Backoff**: delegates delay calculation directly to `resilience.RetryPolicy` with overflow-safe clamping (`ComputeBackoffMs`).
-- **Restart-Intensity Tripping**: sliding-window `RestartTracker` (`maxRestarts` within `windowMs`) with amortized $O(1)$ pruning and monotonic clock-rollback clamping. Exceeding `maxRestarts` transitions the failing child to `.Tripped`.
+- **Restart-Intensity Tripping**: sliding-window `RestartTracker` (`maxRestarts` within `windowMs`) backed by a lazily allocated circular ring buffer with zero steady-state heap allocations and monotonic clock-rollback clamping. Exceeding `maxRestarts` transitions the failing child to `.Tripped`.
 - **LIFO Graceful Shutdown**: `Stop()` wakes the controller immediately via a `Channel[Bool]` stop signal, stops children in reverse registration order (`n - 1` down to `0`), executes optional `stopFn` hooks once per child outside locks, and exits cleanly well under `500ms`.
-- **Concurrency & Callback Safety**: `Supervisor` stores a heap-boxed `^SupervisorState` plus a sibling `Channel[Bool](1)` lock handle (C4/C7). All user callbacks (`runFn`, `healthFn`, `stopFn`) and optional `LifecycleLogger` emissions run outside the lock (P8).
+- **Concurrency & Callback Safety**: `Supervisor` stores a shared `Mutex[SupervisorState]` handle (C4/C7) with SoA status snapshots and hybrid O(1) duplicate-name indexing. All user callbacks (`runFn`, `healthFn`, `stopFn`) and optional `LifecycleLogger` emissions run outside the lock (P8).
 - **Pre-Alloc Limits**: `SupervisorLimits{ maxChildren: 4096 }` validates capacity before registering children (P3).
 
 ## Quick Start
@@ -97,14 +97,14 @@ sup.Stop()
 
 ## Performance Baselines
 
-Measured historically with `lin bench . --samples 5 --time 200ms` (package now requires Lin `>=0.22.0`):
+Measured with `lin bench . --samples 5 --time 200ms` on Apple Silicon (`aarch64-macos`, Lin `0.22.0-rc.1`):
 
-| Benchmark | Median | B/op | Allocs/op |
-| --- | --- | --- | --- |
-| `BenchStatusSnapshot` | `4.4 us` | `304 B` | `2` |
-| `BenchBackoffCompute` | `124.2 ns` | `0 B` | `0` |
-| `BenchRestartDecision` | `758.3 ns` | `39 B` | `0` |
-| `BenchChildRegister100` | `1.5 ms` | `49.7 KB` | `110` |
+| Benchmark | `0.3.1` Baseline | `0.3.2` Optimized | Speedup | B/op | Allocs/op |
+| --- | --- | --- | --- | --- | --- |
+| `BenchBackoffCompute` | `25.3 ns` | `8.7 ns` | `2.91x` | `0 B` | `0` |
+| `BenchRestartDecision` | `80.1 ns` (`39 B`) | `28.6 ns` | `2.80x` | `0 B` | `0` |
+| `BenchChildRegister100` | `76.1 us` (`110a`) | `32.3 us` | `2.36x` | `53.8 KB` | `26` |
+| `BenchStatusSnapshot` | `446.0 ns` | `344.4 ns` | `1.29x` | `304 B` | `2` |
 
 ## Known Limitations
 
