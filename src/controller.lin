@@ -20,7 +20,7 @@ struct ChildEvent {
 struct ChildHandle {
 	active: Bool
 	gen: I64
-	stopCh: Channel[Bool]
+	stopCh: Channel[Unit]
 	task: ?Task[Unit]
 	stopFnCalled: Bool
 }
@@ -79,9 +79,9 @@ struct SupervisorCore {
 	records: List[ChildRecord]
 	statuses: List[ChildStatus]
 	childNames: ?Map[String, Bool]
-	ctrlStopCh: ?Channel[Bool]
+	ctrlStopCh: ?Channel[Unit]
 	ctrlTask: ?Task[Unit]
-	stopDoneCh: ?Channel[Bool]
+	stopDoneCh: ?Channel[Unit]
 	logger: ?LifecycleLogger
 }
 
@@ -99,7 +99,7 @@ fun SaturatingAddMs(nowMs: I64, deltaMs: I64) -> I64 {
 	nowMs + deltaMs
 }
 
-fun IsStopped(ch: Channel[Bool]) -> Bool {
+fun IsStopped(ch: Channel[Unit]) -> Bool {
 	match ch.TryRecv() {
 		.Ok(_) => true
 		.Closed => true
@@ -107,13 +107,13 @@ fun IsStopped(ch: Channel[Bool]) -> Bool {
 	}
 }
 
-fun CloseStopChannel(var ch: Channel[Bool]) {
-	_ = ch.TrySend(true)
+fun CloseStopChannel(var ch: Channel[Unit]) {
+	_ = ch.TrySend(.())
 	ch.Close()
 }
 
 /// Sleeps up to `durationMs` in short slices, returning `true` if stopped early.
-fun SleepInterruptible(stopCh: Channel[Bool], durationMs: I64) -> Bool {
+fun SleepInterruptible(stopCh: Channel[Unit], durationMs: I64) -> Bool {
 	if IsStopped(stopCh) {
 		return true
 	}
@@ -136,7 +136,7 @@ fun SleepInterruptible(stopCh: Channel[Bool], durationMs: I64) -> Bool {
 	false
 }
 
-fun SendChildEvent(eventCh: Channel[ChildEvent], stopCh: Channel[Bool], ev: ChildEvent) {
+fun SendChildEvent(eventCh: Channel[ChildEvent], stopCh: Channel[Unit], ev: ChildEvent) {
 	match eventCh.TrySend(ev) {
 		.Ok => return
 		.Closed => return
@@ -158,7 +158,7 @@ fun EmitLog(loggerOpt: ?LifecycleLogger, level: LogLevel, msg: String, childName
 	}
 }
 
-fun RunChildWorker(idx: I64, gen: I64, spec: ChildSpec, stopCh: Channel[Bool], eventCh: Channel[ChildEvent]) {
+fun RunChildWorker(idx: I64, gen: I64, spec: ChildSpec, stopCh: Channel[Unit], eventCh: Channel[ChildEvent]) {
 	if IsStopped(stopCh) {
 		SendChildEvent(eventCh, stopCh, ChildEvent{ idx: idx; gen: gen; kind: .ExitedClean })
 		return
@@ -188,7 +188,7 @@ fun RunChildWorker(idx: I64, gen: I64, spec: ChildSpec, stopCh: Channel[Bool], e
 }
 
 fun SpawnChildAt(sup: Supervisor, idx: I64, gen: I64, spec: ChildSpec, eventCh: Channel[ChildEvent]) -> ChildHandle {
-	let stopCh = Channel[Bool].New(1)
+	let stopCh = Channel[Unit].New(1)
 	SetChildState(sup, idx, .Running)
 	let task = spawn RunChildWorker(idx, gen, spec, stopCh, eventCh)
 	ChildHandle{
@@ -284,7 +284,7 @@ fun RestartGroup(
 fun RunController(
 	sup: Supervisor,
 	strategy: InternalStrategy,
-	ctrlStopCh: Channel[Bool],
+	ctrlStopCh: Channel[Unit],
 	specs: List[ChildSpec],
 	startGen: I64,
 ) {

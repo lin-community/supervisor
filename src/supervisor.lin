@@ -12,14 +12,11 @@
 
 const NAME_INDEX_THRESHOLD: I64 = 8
 
-let SUP_COMPAT_LOCK: Channel[Bool] = Channel[Bool].New(0)
-
 /// Concurrency-safe OTP-style supervisor handle.
 ///
 /// Copying a `Supervisor` shares the underlying mutex-protected state.
 pub struct Supervisor {
 	state: ^SupervisorState
-	lock: Channel[Bool]
 }
 
 @Inline
@@ -122,16 +119,16 @@ fun NewSupervisorState(
 }
 
 enum StartStep {
-	WaitPending(Channel[Bool])
+	WaitPending(Channel[Unit])
 	ErrAlreadyRunning
-	CleanupOld(?Channel[Bool], ?Task[Unit], Channel[Bool])
+	CleanupOld(?Channel[Unit], ?Task[Unit], Channel[Unit])
 	Started
 }
 
 enum StopStep {
 	Done
-	WaitPending(Channel[Bool])
-	JoinOld(?Channel[Bool], ?Task[Unit], Channel[Bool])
+	WaitPending(Channel[Unit])
+	JoinOld(?Channel[Unit], ?Task[Unit], Channel[Unit])
 }
 
 def Supervisor {
@@ -139,7 +136,6 @@ def Supervisor {
 	pub fun New(strategy: RestartStrategy) -> Supervisor {
 		Supervisor{
 			state: NewSupervisorState(strategy, ToInternalStrategy(strategy), SupervisorLimits.Default())
-			lock: SUP_COMPAT_LOCK
 		}
 	}
 
@@ -148,7 +144,6 @@ def Supervisor {
 		try limits.Validate()
 		.Ok(Supervisor{
 			state: NewSupervisorState(strategy, ToInternalStrategy(strategy), limits)
-			lock: SUP_COMPAT_LOCK
 		})
 	}
 
@@ -159,17 +154,13 @@ def Supervisor {
 	pub fun NewRestForOne() -> Supervisor {
 		Supervisor{
 			state: NewSupervisorState(.OneForOne, .RestForOne, SupervisorLimits.Default())
-			lock: SUP_COMPAT_LOCK
 		}
 	}
 
 	/// Creates a new Erlang/OTP `RestForOne` supervisor with explicit resource limits.
 	pub fun NewRestForOneWithLimits(limits: SupervisorLimits) -> Supervisor ! SupervisorError {
 		try limits.Validate()
-		.Ok(Supervisor{
-			state: NewSupervisorState(.OneForOne, .RestForOne, limits)
-			lock: SUP_COMPAT_LOCK
-		})
+		.Ok(Supervisor{ state: NewSupervisorState(.OneForOne, .RestForOne, limits) })
 	}
 
 	/// Returns the canonical name of the active restart strategy (`"OneForOne"`, `"OneForAll"`, or `"RestForOne"`).
@@ -263,7 +254,7 @@ def Supervisor {
 				let oldTask = st.ctrlTask
 				let oldStop = st.ctrlStopCh
 				if oldTask.IsSome() || oldStop.IsSome() {
-					let doneCh = Channel[Bool].New(1)
+					let doneCh = Channel[Unit].New(1)
 					st.ctrlTask = .None
 					st.ctrlStopCh = .None
 					st.stopDoneCh = .Some(doneCh)
@@ -289,7 +280,7 @@ def Supervisor {
 					specs.Push(rec.spec)
 					i += 1
 				}
-				let ctrlStopCh = Channel[Bool].New(1)
+				let ctrlStopCh = Channel[Unit].New(1)
 				let task = spawn RunController(self, strategy, ctrlStopCh, specs, startGen)
 				st.ctrlStopCh = .Some(ctrlStopCh)
 				st.ctrlTask = .Some(task)
@@ -344,7 +335,7 @@ def Supervisor {
 						.Some(waitCh) => return StopStep.WaitPending(waitCh)
 					}
 				}
-				let doneCh = Channel[Bool].New(1)
+				let doneCh = Channel[Unit].New(1)
 				st.running = false
 				st.generation += 1
 				st.ctrlStopCh = .None
